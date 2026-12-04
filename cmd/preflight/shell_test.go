@@ -17,14 +17,18 @@ func TestShellArgsSftpKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("shellArgs: %v", err)
 	}
-	if len(args) != 5 || args[0] != "-p" || args[1] != "2222" || args[2] != "-i" {
-		t.Fatalf("args = %v, want [-p 2222 -i <key> deploy@ssh.example.com]", args)
+	// Default keep-alive is on: -o ServerAliveInterval=60 -o ServerAliveCountMax=3.
+	if len(args) != 9 || args[0] != "-p" || args[1] != "2222" || args[2] != "-i" {
+		t.Fatalf("args = %v, want [-p 2222 -i <key> -o ServerAliveInterval=60 -o ServerAliveCountMax=3 deploy@ssh.example.com]", args)
 	}
 	if !filepath.IsAbs(args[3]) || filepath.Base(args[3]) != "id_ed25519" || filepath.Dir(args[3]) == "keys" {
 		t.Fatalf("key path should be absolute and expanded from ~: %q", args[3])
 	}
-	if args[4] != "deploy@ssh.example.com" {
-		t.Fatalf("target = %q", args[4])
+	if args[4] != "-o" || args[5] != "ServerAliveInterval=60" || args[6] != "-o" || args[7] != "ServerAliveCountMax=3" {
+		t.Fatalf("keep-alive options missing: %v", args)
+	}
+	if args[8] != "deploy@ssh.example.com" {
+		t.Fatalf("target = %q", args[8])
 	}
 }
 
@@ -37,9 +41,74 @@ func TestShellArgsDefaultPortNoKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("shellArgs: %v", err)
 	}
-	want := []string{"-p", "0", "user@host.local"}
-	if len(args) != len(want) || args[0] != "-p" || args[2] != want[2] {
+	want := []string{"-p", "0", "-o", "ServerAliveInterval=60", "-o", "ServerAliveCountMax=3", "user@host.local"}
+	if len(args) != len(want) {
 		t.Fatalf("args = %v, want %v", args, want)
+	}
+	for i := range want {
+		if i == 6 {
+			continue // destination checked below
+		}
+		if args[i] != want[i] {
+			t.Fatalf("args = %v, want %v", args, want)
+		}
+	}
+	if args[6] != "user@host.local" {
+		t.Fatalf("target = %q", args[6])
+	}
+}
+
+func TestShellArgsKeepAliveDisabled(t *testing.T) {
+	account := config.Account{
+		ID: "prod", Protocol: "sftp", Host: "host.local", Port: 22,
+		Auth:              config.Auth{Type: "password", Username: "user"},
+		KeepAliveInterval: config.KeepAliveIntervalPtr(0),
+	}
+	args, err := shellArgs(account)
+	if err != nil {
+		t.Fatalf("shellArgs: %v", err)
+	}
+	want := []string{"-p", "22", "user@host.local"}
+	if len(args) != len(want) {
+		t.Fatalf("disabled keep-alive should pass no -o options: %v", args)
+	}
+	if args[2] != want[2] {
+		t.Fatalf("target = %q, want %q", args[2], want[2])
+	}
+}
+
+func TestShellArgsKeepAliveCustom(t *testing.T) {
+	account := config.Account{
+		ID: "prod", Protocol: "sftp", Host: "host.local", Port: 22,
+		Auth:              config.Auth{Type: "password", Username: "user"},
+		KeepAliveInterval: config.KeepAliveIntervalPtr(30),
+	}
+	args, err := shellArgs(account)
+	if err != nil {
+		t.Fatalf("shellArgs: %v", err)
+	}
+	found := false
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "-o" && args[i+1] == "ServerAliveInterval=30" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("custom interval missing from args: %v", args)
+	}
+	if args[len(args)-1] != "user@host.local" {
+		t.Fatalf("destination must stay last, got %v", args)
+	}
+}
+
+func TestShellArgsKeepAliveInvalid(t *testing.T) {
+	account := config.Account{
+		ID: "prod", Protocol: "sftp", Host: "host.local", Port: 22,
+		Auth:              config.Auth{Type: "password", Username: "user"},
+		KeepAliveInterval: config.KeepAliveIntervalPtr(5),
+	}
+	if _, err := shellArgs(account); err == nil {
+		t.Fatal("out-of-range keepalive_interval must fail shellArgs")
 	}
 }
 

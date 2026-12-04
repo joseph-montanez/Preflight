@@ -14,6 +14,7 @@ import (
 
 	"preflight/internal/config"
 	"preflight/internal/domain"
+	"preflight/internal/remote/keepalive"
 
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
@@ -28,6 +29,7 @@ type Client struct {
 	sshClient *ssh.Client
 	sftp      *sftp.Client
 	agentConn net.Conn
+	keepalive *keepalive.Runner
 }
 
 func New(cfg config.Account, prompt SecretPrompt) *Client {
@@ -35,6 +37,12 @@ func New(cfg config.Account, prompt SecretPrompt) *Client {
 }
 
 func (c *Client) Connect() error {
+	// Validate the keep-alive setting before prompting for secrets so a
+	// config error never costs an interactive prompt or a dial.
+	secs, enabled, err := c.cfg.EffectiveKeepAliveInterval()
+	if err != nil {
+		return err
+	}
 	auth, err := c.authMethods()
 	if err != nil {
 		return err
@@ -46,16 +54,56 @@ func (c *Client) Connect() error {
 		Timeout:         15 * time.Second,
 	}
 	address := net.JoinHostPort(c.cfg.Host, fmt.Sprintf("%d", c.cfg.Port))
-	c.sshClient, err = ssh.Dial("tcp", address, sshConfig)
-	if err != nil {
-		return err
+	if !enabled {
+		c.sshClient, err = ssh.Dial("tcp", address, sshConfig)
+		if err != nil {
+			return err
+		}
+	} else {
+		interval := time.Duration(secs) * time.Second
+		dialer := &net.Dialer{
+			Timeout: 15 * time.Second,
+			KeepAliveConfig: net.KeepAliveConfig{
+				Enable:   true,
+				Idle:     interval,
+				Interval: interval,
+				Count:    config.KeepAliveCountMax,
+			},
+		}
+		raw, err := dialer.Dial("tcp", address)
+		if err != nil {
+			return err
+		}
+		sshConn, chans, reqs, err := ssh.NewClientConn(raw, address, sshConfig)
+		if err != nil {
+			_ = raw.Close()
+			return err
+		}
+		c.sshClient = ssh.NewClient(sshConn, chans, reqs)
 	}
 	c.sftp, err = sftp.NewClient(c.sshClient)
 	if err != nil {
 		_ = c.sshClient.Close()
 		return err
 	}
+	if enabled {
+		interval := time.Duration(secs) * time.Second
+		sshClient := c.sshClient
+		c.keepalive = keepalive.Start(interval, c.probe, func() {
+			_ = sshClient.Close()
+		})
+	}
 	return nil
+}
+
+// probe sends one SSH-level keep-alive. A refused reply still proves
+// the server is alive, so only a transport error counts as a failure.
+func (c *Client) probe() error {
+	if c.sshClient == nil {
+		return errors.New("SFTP client is not connected")
+	}
+	_, _, err := c.sshClient.SendRequest("keepalive@openssh.com", true, nil)
+	return err
 }
 
 func (c *Client) authMethods() ([]ssh.AuthMethod, error) {
@@ -114,6 +162,12 @@ func (c *Client) authMethods() ([]ssh.AuthMethod, error) {
 }
 
 func (c *Client) Close() error {
+	// Stop probing before tearing down the transport: the probe runs
+	// on its own goroutine and must never fire on a closed client.
+	if c.keepalive != nil {
+		c.keepalive.Stop()
+		c.keepalive = nil
+	}
 	var first error
 	if c.sftp != nil {
 		first = c.sftp.Close()

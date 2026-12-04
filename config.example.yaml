@@ -15,6 +15,9 @@ accounts:
       username: "deploy"
       key_path: "~/.ssh/id_ed25519"
       passphrase_prompt: true
+    # Idle keep-alive, in seconds, for this account's connections
+    # (SSH shell, SFTP, FTP/FTPS). Default 60; 0 disables.
+    keepalive_interval: 60
 
   - id: "legacy-ftps"
     name: "Legacy FTPS"

@@ -36,8 +36,12 @@ func openShell(account config.Account, secrets *config.Secrets) error {
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	fmt.Fprintf(os.Stderr, "Opening shell: %s@%s:%d (exit the shell to return to preflight)\n",
-		account.Auth.Username, account.Host, account.Port)
+	note := ""
+	if secs, enabled, err := account.EffectiveKeepAliveInterval(); err == nil && enabled {
+		note = fmt.Sprintf(" keepalive %ds", secs)
+	}
+	fmt.Fprintf(os.Stderr, "Opening shell: %s@%s:%d%s (exit the shell to return to preflight)\n",
+		account.Auth.Username, account.Host, account.Port, note)
 	return cmd.Run()
 }
 
@@ -76,6 +80,16 @@ func shellArgs(account config.Account) ([]string, error) {
 	args := []string{"-p", strconv.Itoa(account.Port)}
 	if strings.EqualFold(account.Auth.Type, "key") && strings.TrimSpace(account.Auth.KeyPath) != "" {
 		args = append(args, "-i", config.ExpandPath(account.Auth.KeyPath))
+	}
+	secs, enabled, err := account.EffectiveKeepAliveInterval()
+	if err != nil {
+		return nil, err
+	}
+	if enabled {
+		args = append(args,
+			"-o", fmt.Sprintf("ServerAliveInterval=%d", secs),
+			"-o", fmt.Sprintf("ServerAliveCountMax=%d", config.KeepAliveCountMax),
+		)
 	}
 	return append(args, account.Auth.Username+"@"+account.Host), nil
 }

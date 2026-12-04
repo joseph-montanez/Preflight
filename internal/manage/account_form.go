@@ -12,18 +12,19 @@ import (
 )
 
 const (
-	tagID       = "id"
-	tagName     = "name"
-	tagProtocol = "protocol"
-	tagHost     = "host"
-	tagPort     = "port"
-	tagTLS      = "tls"
-	tagAuth     = "auth"
-	tagUser     = "username"
-	tagKey      = "key_path"
-	tagPassHint = "passphrase"
-	tagPassEnv  = "password_env"
-	tagSecret   = "secret"
+	tagID        = "id"
+	tagName      = "name"
+	tagProtocol  = "protocol"
+	tagHost      = "host"
+	tagPort      = "port"
+	tagTLS       = "tls"
+	tagAuth      = "auth"
+	tagUser      = "username"
+	tagKey       = "key_path"
+	tagPassHint  = "passphrase"
+	tagPassEnv   = "password_env"
+	tagSecret    = "secret"
+	tagKeepalive = "keepalive"
 )
 
 func defaultPort(protocol string) int {
@@ -40,6 +41,46 @@ func boolVal(v bool) string {
 		return "1"
 	}
 	return "0"
+}
+
+// keepAliveFieldValue renders the account's keep-alive setting for the
+// form: empty means the default (placeholder shows it), otherwise the
+// explicit seconds (0 = off).
+func keepAliveFieldValue(acc config.Account) string {
+	if acc.KeepAliveInterval == nil {
+		return ""
+	}
+	return strconv.Itoa(*acc.KeepAliveInterval)
+}
+
+// parseKeepAliveField parses the keep-alive form value: empty means
+// unset (default), otherwise 0 (off) or a second count in range.
+func parseKeepAliveField(s string) (*int, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil, nil
+	}
+	v, err := strconv.Atoi(s)
+	if err != nil {
+		return nil, fmt.Errorf("keep-alive must be 0 (off) or %d-%d seconds", config.MinKeepAliveInterval, config.MaxKeepAliveInterval)
+	}
+	if v == 0 {
+		return config.KeepAliveIntervalPtr(0), nil
+	}
+	if v < config.MinKeepAliveInterval || v > config.MaxKeepAliveInterval {
+		return nil, fmt.Errorf("keep-alive must be 0 (off) or %d-%d seconds, got %d", config.MinKeepAliveInterval, config.MaxKeepAliveInterval, v)
+	}
+	return config.KeepAliveIntervalPtr(v), nil
+}
+
+// keepAliveFromForm reads the keep-alive field, tolerating forms built
+// without it (nil field means unset).
+func keepAliveFromForm(f *Form) (*int, error) {
+	fld := f.byTag(tagKeepalive)
+	if fld == nil {
+		return nil, nil
+	}
+	return parseKeepAliveField(fld.Value)
 }
 
 // secretFieldHint describes the stored state of an account's secret.
@@ -119,6 +160,7 @@ func (m *Model) openAccountForm(idx int) {
 			}
 			return v
 		}},
+		{Tag: tagKeepalive, Kind: KindText, Label: "Keep-alive (sec, 0 = off)", Value: keepAliveFieldValue(acc), Placeholder: strconv.Itoa(config.DefaultKeepAliveInterval), Hint: "SSH/SFTP/FTP idle keep-alive; 0 disables"},
 		{Tag: tagAuth, Kind: KindSelect, Label: "Auth type", Value: acc.Auth.Type, Options: []string{"key", "agent", "password"}, OnChange: onAuth},
 		{Tag: tagUser, Kind: KindText, Label: "Username", Value: acc.Auth.Username, Placeholder: "deploy"},
 		{Tag: tagKey, Kind: KindFile, Label: "Key path", Value: acc.Auth.KeyPath, Placeholder: "~/.ssh/id_ed25519", Hint: "Tab to complete", Complete: func(v string) ([]string, error) {
@@ -130,6 +172,9 @@ func (m *Model) openAccountForm(idx int) {
 	}
 
 	form := NewForm(title, fields, func(f *Form) error {
+		if _, err := keepAliveFromForm(f); err != nil {
+			return err
+		}
 		a := accountFromForm(f)
 		if strings.TrimSpace(a.ID) == "" {
 			return fmt.Errorf("ID is required")
@@ -255,13 +300,17 @@ func accountFromForm(f *Form) config.Account {
 	if port < 1 {
 		port = defaultPort(protocol)
 	}
+	// The save handler validates the field first; an invalid value here
+	// (connection-test path) falls back to unset rather than blocking.
+	keepAlive, _ := keepAliveFromForm(f)
 	return config.Account{
-		ID:       strings.TrimSpace(f.byTag(tagID).Value),
-		Name:     strings.TrimSpace(f.byTag(tagName).Value),
-		Protocol: protocol,
-		Host:     strings.TrimSpace(f.byTag(tagHost).Value),
-		Port:     port,
-		TLSMode:  f.byTag(tagTLS).Value,
+		ID:                strings.TrimSpace(f.byTag(tagID).Value),
+		Name:              strings.TrimSpace(f.byTag(tagName).Value),
+		Protocol:          protocol,
+		Host:              strings.TrimSpace(f.byTag(tagHost).Value),
+		Port:              port,
+		TLSMode:           f.byTag(tagTLS).Value,
+		KeepAliveInterval: keepAlive,
 		Auth: config.Auth{
 			Type:             f.byTag(tagAuth).Value,
 			Username:         strings.TrimSpace(f.byTag(tagUser).Value),

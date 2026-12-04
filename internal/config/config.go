@@ -31,6 +31,40 @@ type Account struct {
 	Port     int    `yaml:"port"`
 	TLSMode  string `yaml:"tls_mode,omitempty"`
 	Auth     Auth   `yaml:"auth"`
+	// KeepAliveInterval is the idle keep-alive period in seconds for
+	// the account's connections. Nil means the default; 0 disables
+	// keep-alive and restores the previous behaviour.
+	KeepAliveInterval *int `yaml:"keepalive_interval,omitempty"`
+}
+
+// Keep-alive defaults and bounds shared by every transport. The count
+// is fixed (not another knob): three missed replies then give up.
+const (
+	DefaultKeepAliveInterval = 60
+	KeepAliveCountMax        = 3
+	MinKeepAliveInterval     = 10
+	MaxKeepAliveInterval     = 3600
+)
+
+// KeepAliveIntervalPtr builds a KeepAliveInterval value for tests and forms.
+func KeepAliveIntervalPtr(v int) *int { return &v }
+
+// EffectiveKeepAliveInterval resolves the account's keep-alive setting:
+// unset means the default, 0 means disabled, otherwise the configured
+// seconds. Out-of-range values are an error, never silently clamped.
+func (a Account) EffectiveKeepAliveInterval() (int, bool, error) {
+	if a.KeepAliveInterval == nil {
+		return DefaultKeepAliveInterval, true, nil
+	}
+	v := *a.KeepAliveInterval
+	if v == 0 {
+		return 0, false, nil
+	}
+	if v < MinKeepAliveInterval || v > MaxKeepAliveInterval {
+		return 0, false, fmt.Errorf("account %q keepalive_interval must be 0 (off) or %d-%d seconds, got %d",
+			a.ID, MinKeepAliveInterval, MaxKeepAliveInterval, v)
+	}
+	return v, true, nil
 }
 
 type Auth struct {

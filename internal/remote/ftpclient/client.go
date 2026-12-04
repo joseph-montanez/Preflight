@@ -16,6 +16,7 @@ import (
 
 	"preflight/internal/config"
 	"preflight/internal/domain"
+	"preflight/internal/remote/keepalive"
 
 	ftp "github.com/jlaffaye/ftp"
 )
@@ -23,10 +24,11 @@ import (
 type SecretPrompt func(label string) (string, error)
 
 type Client struct {
-	cfg    config.Account
-	prompt SecretPrompt
-	conn   *ftp.ServerConn
-	mu     sync.Mutex
+	cfg       config.Account
+	prompt    SecretPrompt
+	conn      *ftp.ServerConn
+	mu        sync.Mutex
+	keepalive *keepalive.Runner
 }
 
 func New(cfg config.Account, prompt SecretPrompt) *Client {
@@ -34,8 +36,26 @@ func New(cfg config.Account, prompt SecretPrompt) *Client {
 }
 
 func (c *Client) Connect() error {
+	secs, enabled, err := c.cfg.EffectiveKeepAliveInterval()
+	if err != nil {
+		return err
+	}
 	address := net.JoinHostPort(c.cfg.Host, fmt.Sprintf("%d", c.cfg.Port))
-	opts := []ftp.DialOption{ftp.DialWithTimeout(15 * time.Second)}
+	var opts []ftp.DialOption
+	if !enabled {
+		opts = []ftp.DialOption{ftp.DialWithTimeout(15 * time.Second)}
+	} else {
+		interval := time.Duration(secs) * time.Second
+		opts = []ftp.DialOption{ftp.DialWithDialer(net.Dialer{
+			Timeout: 15 * time.Second,
+			KeepAliveConfig: net.KeepAliveConfig{
+				Enable:   true,
+				Idle:     interval,
+				Interval: interval,
+				Count:    config.KeepAliveCountMax,
+			},
+		})}
+	}
 	if strings.EqualFold(c.cfg.Protocol, "ftps") {
 		tlsConfig := &tls.Config{ServerName: c.cfg.Host, MinVersion: tls.VersionTLS12}
 		if strings.EqualFold(c.cfg.TLSMode, "implicit") {
@@ -64,10 +84,41 @@ func (c *Client) Connect() error {
 		return err
 	}
 	c.conn = conn
+	if enabled {
+		interval := time.Duration(secs) * time.Second
+		c.keepalive = keepalive.Start(interval, c.sendNoOp, func() {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if c.conn != nil {
+				_ = c.conn.Quit()
+			}
+		})
+	}
 	return nil
 }
 
+// sendNoOp sends one control-connection keep-alive. ServerConn allows
+// only one in-flight command and every other method holds c.mu for
+// its whole call, so a tick that cannot take the lock skips itself:
+// traffic is flowing, which is itself proof the connection is alive.
+func (c *Client) sendNoOp() error {
+	if !c.mu.TryLock() {
+		return nil
+	}
+	defer c.mu.Unlock()
+	if c.conn == nil {
+		return errors.New("FTP client is not connected")
+	}
+	return c.conn.NoOp()
+}
+
 func (c *Client) Close() error {
+	// Stop probing before taking the lock: a probe never blocks on
+	// the lock, so shutdown cannot deadlock behind a transfer.
+	if c.keepalive != nil {
+		c.keepalive.Stop()
+		c.keepalive = nil
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.conn == nil {

@@ -13,12 +13,13 @@ func TestSaveRoundTrip(t *testing.T) {
 	cfg := &Config{
 		Editor: "hx --log /tmp/hx.log",
 		Accounts: []Account{{
-			ID:       "a1",
-			Name:     "A1",
-			Protocol: "sftp",
-			Host:     "h",
-			Port:     22,
-			Auth:     Auth{Type: "key", Username: "u", KeyPath: "~/.ssh/id_ed25519", PassphrasePrompt: true},
+			ID:                "a1",
+			Name:              "A1",
+			Protocol:          "sftp",
+			Host:              "h",
+			Port:              22,
+			KeepAliveInterval: KeepAliveIntervalPtr(45),
+			Auth:              Auth{Type: "key", Username: "u", KeyPath: "~/.ssh/id_ed25519", PassphrasePrompt: true},
 		}},
 		Projects: []Project{{
 			ID:              "p1",
@@ -44,6 +45,9 @@ func TestSaveRoundTrip(t *testing.T) {
 	}
 	if len(got.Accounts) != 1 || got.Accounts[0].ID != "a1" || !got.Accounts[0].Auth.PassphrasePrompt {
 		t.Fatalf("account round-trip mismatch: %+v", got.Accounts)
+	}
+	if got.Accounts[0].KeepAliveInterval == nil || *got.Accounts[0].KeepAliveInterval != 45 {
+		t.Fatalf("keepalive_interval round-trip mismatch: %+v", got.Accounts[0].KeepAliveInterval)
 	}
 	if got.Editor != "hx --log /tmp/hx.log" {
 		t.Fatalf("editor round-trip mismatch: %q", got.Editor)
@@ -283,6 +287,60 @@ func TestLoadSecretsMissing(t *testing.T) {
 	}
 	if len(s.Accounts) != 0 {
 		t.Fatalf("expected empty secrets, got %+v", s.Accounts)
+	}
+}
+
+func TestEffectiveKeepAliveInterval(t *testing.T) {
+	cases := []struct {
+		name        string
+		interval    *int
+		wantSecs    int
+		wantEnabled bool
+		wantErr     bool
+	}{
+		{"unset means default on", nil, DefaultKeepAliveInterval, true, false},
+		{"zero disables", KeepAliveIntervalPtr(0), 0, false, false},
+		{"custom value", KeepAliveIntervalPtr(30), 30, true, false},
+		{"minimum bound", KeepAliveIntervalPtr(MinKeepAliveInterval), MinKeepAliveInterval, true, false},
+		{"maximum bound", KeepAliveIntervalPtr(MaxKeepAliveInterval), MaxKeepAliveInterval, true, false},
+		{"too small", KeepAliveIntervalPtr(5), 0, false, true},
+		{"negative", KeepAliveIntervalPtr(-1), 0, false, true},
+		{"too large", KeepAliveIntervalPtr(MaxKeepAliveInterval + 1), 0, false, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			acc := Account{ID: "a", KeepAliveInterval: tc.interval}
+			secs, enabled, err := acc.EffectiveKeepAliveInterval()
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("EffectiveKeepAliveInterval: %v", err)
+			}
+			if secs != tc.wantSecs || enabled != tc.wantEnabled {
+				t.Fatalf("got (%d, %v), want (%d, %v)", secs, enabled, tc.wantSecs, tc.wantEnabled)
+			}
+		})
+	}
+}
+
+// TestExampleConfigLoads guards the shipped example: it must parse and
+// carry the documented keepalive_interval default.
+func TestExampleConfigLoads(t *testing.T) {
+	cfg, err := Load(filepath.Join("..", "..", "config.example.yaml"))
+	if err != nil {
+		t.Fatalf("config.example.yaml must parse: %v", err)
+	}
+	acc, err := cfg.Account("prod-web")
+	if err != nil {
+		t.Fatalf("example account missing: %v", err)
+	}
+	secs, enabled, err := acc.EffectiveKeepAliveInterval()
+	if err != nil || !enabled || secs != 60 {
+		t.Fatalf("example keepalive = (%d, %v, %v), want (60, true, nil)", secs, enabled, err)
 	}
 }
 

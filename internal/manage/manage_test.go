@@ -68,6 +68,7 @@ func TestAddAccountAndSave(t *testing.T) {
 	m = sendKey(m, "example.org")
 	m = sendKey(m, "down") // port (leave 22)
 	m = sendKey(m, "down") // tls
+	m = sendKey(m, "down") // keep-alive (leave default)
 	m = sendKey(m, "down") // auth (leave key)
 	m = sendKey(m, "down") // username
 	m = sendKey(m, "deploy")
@@ -192,10 +193,11 @@ func TestReopenPersistsAccount(t *testing.T) {
 	m = sendKey(m, "down")
 	m = sendKey(m, "down")
 	m = sendKey(m, "example.org")
-	m = sendKey(m, "down")
-	m = sendKey(m, "down")
-	m = sendKey(m, "down")
-	m = sendKey(m, "down")
+	m = sendKey(m, "down") // port
+	m = sendKey(m, "down") // tls
+	m = sendKey(m, "down") // keep-alive (leave default)
+	m = sendKey(m, "down") // auth
+	m = sendKey(m, "down") // username
 	m = sendKey(m, "deploy")
 	m = sendKey(m, "down")
 	m = sendKey(m, "~/.ssh/id_ed25519")
@@ -334,8 +336,8 @@ func TestKeyPathCompletion(t *testing.T) {
 	}
 	m := send(New(cfg, filepath.Join(t.TempDir(), "config.yaml")), tea.WindowSizeMsg{Width: 110, Height: 40})
 	m = sendKey(m, "enter")
-	for i := 0; i < 8; i++ {
-		m = sendKey(m, "down") // key path field
+	for i := 0; i < 9; i++ {
+		m = sendKey(m, "down") // key path field (after the keep-alive row)
 	}
 
 	// Type a partial path into a temp dir with known entries.
@@ -360,8 +362,8 @@ func TestKeyPathCompletion(t *testing.T) {
 		}
 	} else {
 		// single candidate: auto-accepted into the field
-		if mm.form.Fields[8].Value != want {
-			t.Fatalf("field = %q, want %q (status=%q err=%q)", mm.form.Fields[8].Value, want, mm.form.status, mm.form.popupErr)
+		if mm.form.Fields[9].Value != want {
+			t.Fatalf("field = %q, want %q (status=%q err=%q)", mm.form.Fields[9].Value, want, mm.form.status, mm.form.popupErr)
 		}
 	}
 }
@@ -381,6 +383,7 @@ func TestPasswordStoredInSecretsFile(t *testing.T) {
 	m = sendKey(m, "ftp.example.com")
 	m = sendKey(m, "down") // port
 	m = sendKey(m, "down") // tls
+	m = sendKey(m, "down") // keep-alive (leave default)
 	m = sendKey(m, "down") // auth (key)
 	m = sendKey(m, " ")    // cycle key -> agent
 	m = sendKey(m, " ")    // cycle agent -> password
