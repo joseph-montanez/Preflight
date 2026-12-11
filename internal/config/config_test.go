@@ -4,7 +4,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestSaveRoundTrip(t *testing.T) {
@@ -418,5 +420,285 @@ func TestIsMappingCovered(t *testing.T) {
 	}
 	if IsMappingCovered("client/src", true, mappings) {
 		t.Error("client/src dir should NOT be covered")
+	}
+}
+
+func TestStepBecomeActive(t *testing.T) {
+	// A YAML bool absent from the block is false, so gating on Enabled alone
+	// would silently ignore the primary form: become: {user: root}.
+	tests := []struct {
+		name string
+		step *BecomeConfig
+		want bool
+	}{
+		{name: "nil", step: nil, want: false},
+		{name: "empty block", step: &BecomeConfig{}, want: false},
+		{name: "user only", step: &BecomeConfig{User: "root"}, want: true},
+		{name: "enabled only", step: &BecomeConfig{Enabled: true}, want: true},
+		{name: "blank user", step: &BecomeConfig{User: "   "}, want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := StepBecomeActive(tc.step); got != tc.want {
+				t.Fatalf("StepBecomeActive = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestEffectiveBecome(t *testing.T) {
+	base := Account{
+		ID: "a", Protocol: "sftp",
+		Auth: Auth{Username: "deploy"},
+		Become: BecomeConfig{
+			User:          "root",
+			PromptRegex:   "(?i)password:",
+			PromptTimeout: "15s",
+			PasswordEnv:   "ROOT_PW",
+		},
+	}
+	t.Run("no step opt-in disables", func(t *testing.T) {
+		if _, enabled, err := base.EffectiveBecome(nil); err != nil || enabled {
+			t.Fatalf("enabled=%v err=%v, want disabled", enabled, err)
+		}
+	})
+	t.Run("step user inherits account settings", func(t *testing.T) {
+		spec, enabled, err := base.EffectiveBecome(&BecomeConfig{User: "root"})
+		if err != nil || !enabled {
+			t.Fatalf("enabled=%v err=%v", enabled, err)
+		}
+		if spec.User != "root" || spec.PasswordEnv != "ROOT_PW" {
+			t.Fatalf("spec = %+v", spec)
+		}
+		if spec.Timeout != 15*time.Second {
+			t.Fatalf("timeout = %s, want 15s from the account", spec.Timeout)
+		}
+	})
+	t.Run("step enabled inherits account user", func(t *testing.T) {
+		spec, enabled, err := base.EffectiveBecome(&BecomeConfig{Enabled: true})
+		if err != nil || !enabled {
+			t.Fatalf("enabled=%v err=%v", enabled, err)
+		}
+		if spec.User != "root" {
+			t.Fatalf("user = %q, want the account default", spec.User)
+		}
+	})
+	t.Run("step overrides account user", func(t *testing.T) {
+		spec, _, err := base.EffectiveBecome(&BecomeConfig{User: "www-data"})
+		if err != nil {
+			t.Fatalf("EffectiveBecome: %v", err)
+		}
+		if spec.User != "www-data" {
+			t.Fatalf("user = %q", spec.User)
+		}
+	})
+	t.Run("empty mode normalises to su", func(t *testing.T) {
+		spec, _, err := base.EffectiveBecome(&BecomeConfig{User: "root"})
+		if err != nil {
+			t.Fatalf("EffectiveBecome: %v", err)
+		}
+		if spec.Mode != BecomeModeSu {
+			t.Fatalf("mode = %q, want %q", spec.Mode, BecomeModeSu)
+		}
+	})
+	t.Run("defaults fill prompt and timeout", func(t *testing.T) {
+		acc := Account{ID: "b", Protocol: "sftp", Auth: Auth{Username: "deploy"}}
+		spec, _, err := acc.EffectiveBecome(&BecomeConfig{User: "root"})
+		if err != nil {
+			t.Fatalf("EffectiveBecome: %v", err)
+		}
+		if spec.PromptRegex != DefaultBecomePrompt {
+			t.Fatalf("prompt = %q, want the default", spec.PromptRegex)
+		}
+		if spec.Timeout != DefaultBecomeTimeout {
+			t.Fatalf("timeout = %s, want the default", spec.Timeout)
+		}
+	})
+	t.Run("unknown mode is rejected, never silently su", func(t *testing.T) {
+		if _, _, err := base.EffectiveBecome(&BecomeConfig{User: "root", Mode: "sodu"}); err == nil {
+			t.Fatal("expected a mode validation error")
+		}
+	})
+	t.Run("bad regex is rejected", func(t *testing.T) {
+		if _, _, err := base.EffectiveBecome(&BecomeConfig{User: "root", PromptRegex: "("}); err == nil {
+			t.Fatal("expected a regex validation error")
+		}
+	})
+	t.Run("bad timeout is rejected", func(t *testing.T) {
+		if _, _, err := base.EffectiveBecome(&BecomeConfig{User: "root", PromptTimeout: "soon"}); err == nil {
+			t.Fatal("expected a timeout validation error")
+		}
+	})
+	t.Run("out of range timeout is rejected", func(t *testing.T) {
+		if _, _, err := base.EffectiveBecome(&BecomeConfig{User: "root", PromptTimeout: "1h"}); err == nil {
+			t.Fatal("expected a range validation error")
+		}
+	})
+	t.Run("missing user is an error", func(t *testing.T) {
+		acc := Account{ID: "c", Protocol: "sftp", Auth: Auth{Username: "deploy"}}
+		if _, _, err := acc.EffectiveBecome(&BecomeConfig{Enabled: true}); err == nil {
+			t.Fatal("expected a missing-user error")
+		}
+	})
+}
+
+func TestBecomeSpecNeedsBecomePassword(t *testing.T) {
+	// pam_rootok authorises su whenever the calling uid is 0, and su skips
+	// the prompt when it would not change user. Both must be recognised, or
+	// the transport would wait for a prompt that never comes.
+	tests := []struct {
+		name  string
+		spec  BecomeSpecConfig
+		login string
+		want  bool
+	}{
+		{name: "deploy to root", spec: BecomeSpecConfig{User: "root"}, login: "deploy", want: true},
+		{name: "root to root", spec: BecomeSpecConfig{User: "root"}, login: "root", want: false},
+		{name: "root to www-data", spec: BecomeSpecConfig{User: "www-data"}, login: "root", want: false},
+		{name: "same user", spec: BecomeSpecConfig{User: "deploy"}, login: "deploy", want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.spec.NeedsBecomePassword(tc.login); got != tc.want {
+				t.Fatalf("NeedsBecomePassword = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTaskValidateBecome(t *testing.T) {
+	account := Account{ID: "a", Protocol: "sftp", Auth: Auth{Username: "deploy"},
+		Become: BecomeConfig{User: "root"}}
+	tests := []struct {
+		name    string
+		step    TaskStep
+		wantErr string
+	}{
+		{
+			name:    "become on upload step",
+			step:    TaskStep{AccountID: "a", Upload: "x", Remote: "/y", Become: &BecomeConfig{User: "root"}},
+			wantErr: "run steps only",
+		},
+		{
+			name:    "empty become block",
+			step:    TaskStep{AccountID: "a", Run: "id", Become: &BecomeConfig{}},
+			wantErr: "needs user or enabled",
+		},
+		{
+			name:    "unsupported mode",
+			step:    TaskStep{AccountID: "a", Run: "id", Become: &BecomeConfig{User: "root", Mode: "doas"}},
+			wantErr: "mode",
+		},
+		{
+			name:    "bad regex",
+			step:    TaskStep{AccountID: "a", Run: "id", Become: &BecomeConfig{User: "root", PromptRegex: "("}},
+			wantErr: "prompt_regex",
+		},
+		{
+			name: "valid become",
+			step: TaskStep{AccountID: "a", Run: "id", Become: &BecomeConfig{User: "root"}},
+		},
+		{
+			name: "no become",
+			step: TaskStep{AccountID: "a", Run: "id"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.step.Validate(account, "t", 0)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("expected an error containing %q", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error %q does not mention %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateTasksRejectsBecomeOnNonSFTPAccount(t *testing.T) {
+	cfg := Config{
+		Accounts: []Account{{
+			ID: "f", Protocol: "ftp", Auth: Auth{Username: "u"},
+			Become: BecomeConfig{User: "root"},
+		}},
+		Tasks: []Task{{ID: "t", Steps: []TaskStep{{AccountID: "f", Run: "id"}}}},
+	}
+	err := cfg.ValidateTasks()
+	if err == nil || !strings.Contains(err.Error(), "become requires an sftp account") {
+		t.Fatalf("expected the become/protocol error, got %v", err)
+	}
+}
+
+func TestAccountSecretLookupRoutesBecomeSeparately(t *testing.T) {
+	// The whole point of the separate field: a su prompt must never be
+	// answered with the SSH password, and vice versa.
+	stored := AccountSecret{Password: "ssh-pw", BecomePassword: "root-pw", Passphrase: "key-pw"}
+	tests := []struct {
+		label  string
+		want   string
+		wantOK bool
+	}{
+		{label: BecomePromptLabel("root"), want: "root-pw", wantOK: true},
+		{label: "SSH password", want: "ssh-pw", wantOK: true},
+		{label: "SSH key passphrase", want: "key-pw", wantOK: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.label, func(t *testing.T) {
+			got, ok := stored.Lookup(tc.label)
+			if got != tc.want || ok != tc.wantOK {
+				t.Fatalf("Lookup(%q) = %q,%v want %q,%v", tc.label, got, ok, tc.want, tc.wantOK)
+			}
+		})
+	}
+
+	// A become label must not fall back to the SSH password when unset.
+	sshOnly := AccountSecret{Password: "ssh-pw"}
+	if got, ok := sshOnly.Lookup(BecomePromptLabel("root")); ok {
+		t.Fatalf("become label must not fall back to the SSH password, got %q", got)
+	}
+}
+
+func TestAccountSecretSetMatchesLookup(t *testing.T) {
+	var s AccountSecret
+	s = s.Set(BecomePromptLabel("root"), "root-pw")
+	s = s.Set("SSH key passphrase", "key-pw")
+	s = s.Set("SSH password", "ssh-pw")
+	if s.BecomePassword != "root-pw" || s.Passphrase != "key-pw" || s.Password != "ssh-pw" {
+		t.Fatalf("Set routed fields wrongly: %+v", s)
+	}
+}
+
+// TestExampleConfigTasksValidate guards the shipped example's tasks: a
+// become block in the example must satisfy ValidateTasks, so the docs and
+// the validator cannot drift apart.
+func TestExampleConfigTasksValidate(t *testing.T) {
+	cfg, err := Load(filepath.Join("..", "..", "config.example.yaml"))
+	if err != nil {
+		t.Fatalf("config.example.yaml must parse: %v", err)
+	}
+	if err := cfg.ValidateTasks(); err != nil {
+		t.Fatalf("config.example.yaml tasks must validate: %v", err)
+	}
+	// The staging-then-install task must actually carry the escalation,
+	// otherwise the example documents a workflow it does not perform.
+	task, err := cfg.Task("install-apiv2")
+	if err != nil {
+		t.Fatalf("example task missing: %v", err)
+	}
+	becomeSteps := 0
+	for _, step := range task.Steps {
+		if StepBecomeActive(step.Become) {
+			becomeSteps++
+		}
+	}
+	if becomeSteps != 2 {
+		t.Fatalf("expected 2 become steps in the example, got %d", becomeSteps)
 	}
 }

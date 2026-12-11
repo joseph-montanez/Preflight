@@ -224,6 +224,145 @@ WORKDIR/LOCAL column for the local path and COMMAND/REMOTE for the remote
 path, while the SHELL column holds an optional interpreter like `bash -lc`
 for run steps).
 
+### Running a step as another user (`become`)
+
+When a server only allows `su` to root (rather than sudo), a run step can
+become another user with the target user's password:
+
+```yaml
+accounts:
+  - id: "prod-root"
+    protocol: "sftp"
+    host: "ssh.example.com"
+    port: 22
+    auth:
+      type: "key"
+      username: "deploy"          # log in as the ordinary user
+      key_path: "~/.ssh/id_ed25519"
+    become:                        # settings only; no step inherits this
+      user: "root"
+      mode: "su"                   # optional; empty defaults to "su"
+      prompt_regex: "(?i)password:" # override for a localised su
+      prompt_timeout: "10s"
+      password_env: "PREFLIGHT_ROOT_PASSWORD"
+
+tasks:
+  - id: "install-apiv2"
+    steps:
+      - account_id: "prod-root"
+        upload: "dist/apiv2.bin"
+        remote: "/home/deploy/staging/apiv2.bin"
+      - account_id: "prod-root"
+        become: { user: "root" }   # this step only
+        run: "install -o www-data -g www-data -m 755 /home/deploy/staging/apiv2.bin /var/www/api/apiv2.bin"
+      - account_id: "prod-root"
+        become: { user: "root" }
+        run: "systemctl restart php-fpm"
+```
+
+The account block holds defaults; a step runs as another user **only** when
+it sets its own `become` (`{user: root}`, or `{enabled: true}` to use the
+account's default user), so a privileged step is always visible in the task
+definition. The password is never in `config.yaml`: set it in
+`secrets.yaml` as `accounts.<id>.become_password` (0600, separate from the
+SSH `password` so an account can hold both), or point `password_env` at an
+environment variable, or let preflight prompt for it at run time.
+
+The step runs `su -l <user> -c '<command>'` on the connection already open
+for the account, and its exit status is the command's own, so a failing
+privileged step still fails the run. Two cases skip the password entirely:
+the login user is already the target, or the login user is root
+(`pam_rootok` authorises `su` from uid 0).
+
+Limits worth knowing:
+
+- **`become` only affects run steps.** The interactive **Shell** action still
+  logs in as the account's login user, and sync, upload, download, and the
+  remote browsers always act as that user too, because they use the SFTP
+  subsystem, which the server runs as the login user. To write into a
+  root-owned directory, upload as the login user (into a staging path it can
+  write) and then `install`/`mv` it as root in a `become` step, as above —
+  or give the directory a group the login user belongs to. For an interactive
+  root shell, either `su -l` inside the shell (it prompts for the target's
+  password) or use a real root account, below.
+- **Check whether the server allows root login by key before reaching for
+  `become`.** If `sshd -T | grep permitrootlogin` reports `yes` or
+  `prohibit-password` (a.k.a. `without-password`), the simplest arrangement is
+  a second account that logs in as `root` with its own key: the Shell action,
+  sync, upload, and tasks then all run as root with nothing to type, and no
+  password needs to be stored anywhere. `become` is for the case where root
+  login really is closed (`PermitRootLogin no`) and `su` is the only way in.
+  Keep the root key separate from the unprivileged one, so day-to-day logins
+  do not carry root.
+- `become` needs a PAM-based `su`; it is not sudo. If sudo is available, a
+  per-command `NOPASSWD` sudoers rule is safer, because it needs no shared
+  password and is logged server-side by whom it was invoked.
+- A `become` step needs an SFTP account with key auth (or a password the
+  transport already holds); command output arrives on one stream, because su
+  needs a terminal and a terminal merges stdout and stderr.
+- `become_password` belongs in `secrets.yaml`, never in `config.yaml`: a
+  `password:` key under a `become:` block is not read by anything.
+
+## Web interface
+
+The same workflows are available in a browser UI (vanilla JS, no build
+step, no CDN — everything ships embedded in the binary):
+
+```bash
+preflight -web
+# or: preflight -web -addr 127.0.0.1:8443
+```
+
+The server prints the LAN URLs it listens on. Open one, then log in with
+the startup token: either open the printed `/login?token=...` link once
+(trust-on-first-use) or POST it to `/api/login` (`{"token": "..."}`), which
+sets the session cookie and returns the CSRF token the SPA sends back on
+every mutating request. Token precedence is `-web-token`, then
+`PREFLIGHT_WEB_TOKEN`, then `secrets.yaml`, else a generated token that is
+printed once and never stored.
+
+TLS is on by default: with `tls_cert_file` + `tls_key_file` set the server
+uses that pair, otherwise it generates a self-signed cert next to the
+config on first start and prints its SHA-256 fingerprint — check it matches
+before accepting the browser warning. `allow_plain_http: true` opts into
+plain HTTP instead (LAN-only at most: the token and session then cross the
+network unencrypted).
+
+Scope parity with the TUI: dashboard, sync (scope browser, scan, plan
+review, diff/pull, stale-checked execute, retry), download and upload scans
+with their source/destination pickers, local/remote file editors (explicit
+Save, 1 MiB text cap, conflict dialog), search, known-hosts handling, and
+the full Manage CRUD plus task run/retry with live logs. The one deliberate
+gap is the **interactive SSH shell** (`t` / `-shell`): it is terminal-only
+and has no web equivalent. Secrets never leave the server: the browser only
+ever sees metadata and modal round-trips, and the remote editor reuses the
+stored-credential browse session (it fails closed with 503 when a secret
+is missing — run a scan first).
+
+Settings live under the `web:` block (all optional, validated on startup):
+
+```yaml
+web:
+  addr: ":8443"
+  tls_cert_file: ""
+  tls_key_file: ""
+  allow_plain_http: false
+  browse_timeout_secs: 30
+  workers: 4
+  compare: 4
+```
+
+`-addr`, `-tls-cert`/`-tls-key`, and `-web-token` override the config in
+memory for one run without writing anything back. The Manage page's **web
+settings** tab edits the same fields (a restart applies them; listeners
+never hot-reload).
+
+Browser support: any modern browser with JavaScript, cookies, and
+`EventSource` (job streaming); the UI follows the OS light/dark setting
+with a manual toggle, and dashboard/jobs/run/manage/edit stay usable at
+360 px wide for monitor/cancel/simple actions (wide plan tables scroll;
+diff/review stays desktop-first).
+
 Build:
 
 ```bash
@@ -388,6 +527,7 @@ internal/manage/           interactive config manager TUI (-manage / launcher Ma
 internal/picker/           action-first startup launcher TUI
 internal/taskrun/          ordered remote-command task runner
 internal/tui/              Bubble Tea review UI
+internal/web/              browser UI tier (embedded SPA, job manager, file editors)
 docs/ARCHITECTURE.md        planning/execution rules and next milestones
 ```
 

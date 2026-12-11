@@ -18,8 +18,8 @@ func TestParseSearchQueryPreservesFilterOrder(t *testing.T) {
 		t.Fatalf("filters = %+v, want %d stages", filters, len(wantKinds))
 	}
 	for i, want := range wantKinds {
-		if filters[i].kind != want {
-			t.Fatalf("filter %d kind = %v, want %v (all: %+v)", i, filters[i].kind, want, filters)
+		if filters[i].Kind != want {
+			t.Fatalf("filter %d kind = %v, want %v (all: %+v)", i, filters[i].Kind, want, filters)
 		}
 	}
 
@@ -27,7 +27,7 @@ func TestParseSearchQueryPreservesFilterOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(filters) != 2 || filters[0].kind != searchByType || filters[1].kind != searchByPath {
+	if len(filters) != 2 || filters[0].Kind != searchByType || filters[1].Kind != searchByPath {
 		t.Fatalf("explicit reordered filters = %+v", filters)
 	}
 }
@@ -73,7 +73,7 @@ func TestApplySearchFiltersSupportsTypeAndExtensionForms(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(results) != 1 || results[0].path != tt.want || results[0].dir {
+			if len(results) != 1 || results[0].Path != tt.want || results[0].Dir {
 				t.Fatalf("results = %+v, want file %q", results, tt.want)
 			}
 		})

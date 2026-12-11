@@ -32,14 +32,8 @@ type entry struct {
 	dir  bool
 }
 
-// searchResult is one live-search match: a root-relative path plus
-// whether it is a folder (folders render with a trailing "/" and rank
-// before files within the same score tier).
-type searchResult struct {
-	path string
-	dir  bool
-}
-
+// searchResult is aliased to searchlib.Result in search.go; the pipeline
+// core lives in internal/searchlib.
 type searchIndexMsg struct {
 	dirs  []string
 	files []string
@@ -435,7 +429,7 @@ func (m *Model) handleInputKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	if isAltE {
 		if len(m.results) > 0 {
-			m.startEditor(filepath.Join(m.root, filepath.FromSlash(m.results[m.resultAt].path)))
+			m.startEditor(filepath.Join(m.root, filepath.FromSlash(m.results[m.resultAt].Path)))
 		} else if m.cands != nil {
 			m.startEditor(filepath.Join(m.root, filepath.FromSlash(m.cands[m.candAt])))
 		}
@@ -479,7 +473,7 @@ func (m *Model) handleInputKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return *m, nil
 		}
 		if len(m.results) > 0 {
-			m.jump(m.results[m.resultAt].path)
+			m.jump(m.results[m.resultAt].Path)
 		} else {
 			m.jump(m.input.Value())
 		}
@@ -531,7 +525,7 @@ func (m *Model) toggleResult(i int) {
 	if i < 0 || i >= len(m.results) {
 		return
 	}
-	m.toggleResultPath(m.results[i].path)
+	m.toggleResultPath(m.results[i].Path)
 }
 
 // toggleResultPath marks or unmarks a root-relative path — a search
@@ -1169,12 +1163,12 @@ func (m *Model) renderResults() string {
 			marker = "▸ "
 		}
 		r := m.results[i]
-		name := r.path
-		if r.dir {
+		name := r.Path
+		if r.Dir {
 			name += "/"
 		}
 		mark := ""
-		if m.marked[r.path] {
+		if m.marked[r.Path] {
 			mark = "✓ "
 		}
 		rows = append(rows, marker+mark+truncate(name, m.width-6))

@@ -1,6 +1,7 @@
 package syncer
 
 import (
+	"context"
 	"fmt"
 	"io/fs"
 	"path"
@@ -13,16 +14,27 @@ import (
 // every regular file with its absolute remote path and metadata. Unlike
 // the sync scans it applies NO ignore rules — this is the escape hatch
 // for downloading files that a sync would skip. Symlinks are skipped, as
-// in the sync scans.
-func WalkRemote(client domain.RemoteClient, remoteRoot string, onFile func(remotePath string, meta *domain.FileMeta)) error {
+// in the sync scans. A canceled ctx aborts the walk with ctx.Err();
+// callers close the client on cancel so a blocked transport cannot hang
+// the walk.
+func WalkRemote(ctx context.Context, client domain.RemoteClient, remoteRoot string, onFile func(remotePath string, meta *domain.FileMeta)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	remoteRoot = cleanRemoteRoot(remoteRoot)
 	var walk func(current string) error
 	walk = func(current string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		entries, err := client.ReadDir(current)
 		if err != nil {
 			return err
 		}
 		for _, entry := range entries {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if entry.Name() == "." || entry.Name() == ".." {
 				continue
 			}
@@ -58,10 +70,17 @@ func WalkRemote(client domain.RemoteClient, remoteRoot string, onFile func(remot
 // project exclusions) that receives the absolute path, the walk-
 // relative path and the dir flag, and can prune directories and skip
 // files. Symlinks are skipped, as in the remote walks, and empty
-// directories are never reported (files only).
-func WalkLocal(localRoot string, ignored func(absPath, walkRel string, isDir bool) bool, onFile func(localPath string, meta *domain.FileMeta)) error {
+// directories are never reported (files only). A canceled ctx aborts the
+// walk with ctx.Err().
+func WalkLocal(ctx context.Context, localRoot string, ignored func(absPath, walkRel string, isDir bool) bool, onFile func(localPath string, meta *domain.FileMeta)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	localRoot = filepath.Clean(localRoot)
 	err := filepath.WalkDir(localRoot, func(fullPath string, entry fs.DirEntry, walkErr error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if walkErr != nil {
 			if entry != nil && entry.IsDir() {
 				return filepath.SkipDir

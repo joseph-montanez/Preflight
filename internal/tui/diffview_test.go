@@ -237,3 +237,33 @@ func TestOversizedDiffLoadsDiscardedContentOnDemand(t *testing.T) {
 		t.Fatalf("loaded diff was not rendered: %q", m.viewport.View())
 	}
 }
+
+func TestParseUnifiedDiffMultiHunkSectionIndexing(t *testing.T) {
+	unified := "@@ -1,2 +1,2 @@\n-a\n+b\n c\n@@ -10,2 +10,3 @@\n x\n+y\n+z\n"
+	rows, sections := parseUnifiedDiff(unified)
+	if len(sections) != 2 {
+		t.Fatalf("sections = %d, want 2", len(sections))
+	}
+	var changeIdx []int
+	starts := 0
+	for _, row := range rows {
+		if row.hunk != "" || row.oldKind == diffCellContext {
+			continue
+		}
+		changeIdx = append(changeIdx, row.sectionIndex)
+		if row.isSectionStart {
+			starts++
+		}
+	}
+	if len(changeIdx) != 3 {
+		t.Fatalf("change rows = %d, want 3", len(changeIdx))
+	}
+	for i, want := range []int{0, 1, 1} {
+		if changeIdx[i] != want {
+			t.Fatalf("change row %d section = %d, want %d", i, changeIdx[i], want)
+		}
+	}
+	if starts != 2 {
+		t.Fatalf("section starts = %d, want 2", starts)
+	}
+}

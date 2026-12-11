@@ -3,9 +3,12 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -13,6 +16,9 @@ import (
 type Config struct {
 	Accounts []Account `yaml:"accounts"`
 	Projects []Project `yaml:"projects"`
+	// Web is the non-secret web tier configuration (Phase 0: parsed and
+	// validated only; no HTTP code reads it yet).
+	Web WebConfig `yaml:"web,omitempty"`
 	// Tasks are named ordered sets of remote commands (run configurations).
 	// Absent means no tasks are defined.
 	Tasks []Task `yaml:"tasks,omitempty"`
@@ -35,6 +41,11 @@ type Account struct {
 	// the account's connections. Nil means the default; 0 disables
 	// keep-alive and restores the previous behaviour.
 	KeepAliveInterval *int `yaml:"keepalive_interval,omitempty"`
+	// Become holds default settings for running task run steps as
+	// another user (su). It is settings only: no step runs as another
+	// user unless that step opts in with its own become block, so a
+	// privileged step is always visible in the task definition.
+	Become BecomeConfig `yaml:"become,omitempty"`
 }
 
 // Keep-alive defaults and bounds shared by every transport. The count
@@ -48,6 +59,143 @@ const (
 
 // KeepAliveIntervalPtr builds a KeepAliveInterval value for tests and forms.
 func KeepAliveIntervalPtr(v int) *int { return &v }
+
+// Become modes and defaults. Su is the only implemented mode; empty
+// normalises to it so a config that omits mode is not a second failure
+// mode. BecomeModeSu is also the reason there is no silent fallback for
+// other values: a typo must fail loudly instead of quietly becoming su.
+const (
+	BecomeModeSu           = "su"
+	DefaultBecomeUser      = "root"
+	DefaultBecomePrompt    = "(?i)password:"
+	DefaultBecomeTimeout   = 10 * time.Second
+	MinBecomeTimeout       = 1 * time.Second
+	MaxBecomeTimeout       = 120 * time.Second
+	becomePromptMaxLiteral = 512
+)
+
+// BecomeConfig configures running a run step as another user through an
+// interactive password prompt (su -l <user> -c <command>). The password
+// itself is never stored here: it comes from PasswordEnv or from
+// secrets.yaml (accounts.<id>.become_password).
+type BecomeConfig struct {
+	User          string `yaml:"user,omitempty"`
+	Mode          string `yaml:"mode,omitempty"`
+	PromptRegex   string `yaml:"prompt_regex,omitempty"`
+	PromptTimeout string `yaml:"prompt_timeout,omitempty"`
+	PasswordEnv   string `yaml:"password_env,omitempty"`
+	// Enabled is the step-level opt-in used when the step wants the
+	// account's default user rather than naming one. It is ignored on
+	// Account.Become, which is settings only.
+	Enabled bool `yaml:"enabled,omitempty"`
+}
+
+// StepBecomeActive reports whether a step opted in to becoming another
+// user. A non-nil block that names a user is active even though Enabled
+// is false: a YAML bool absent from the block is the zero value, so
+// gating on Enabled alone would silently ignore `become: {user: root}`.
+func StepBecomeActive(step *BecomeConfig) bool {
+	if step == nil {
+		return false
+	}
+	return step.Enabled || strings.TrimSpace(step.User) != ""
+}
+
+// EffectiveBecome resolves the step's become block over the account's
+// defaults. It returns enabled=false when the step did not opt in, so
+// callers never run a step as another user by accident. The returned
+// prompt regex and timeout always have usable defaults, and mode is
+// normalised so callers never compare against the empty string.
+func (a Account) EffectiveBecome(step *BecomeConfig) (spec BecomeSpecConfig, enabled bool, err error) {
+	if !StepBecomeActive(step) {
+		return BecomeSpecConfig{}, false, nil
+	}
+	merged := a.Become
+	if step != nil {
+		if v := strings.TrimSpace(step.User); v != "" {
+			merged.User = v
+		}
+		if v := strings.TrimSpace(step.Mode); v != "" {
+			merged.Mode = v
+		}
+		if v := strings.TrimSpace(step.PromptRegex); v != "" {
+			merged.PromptRegex = v
+		}
+		if v := strings.TrimSpace(step.PromptTimeout); v != "" {
+			merged.PromptTimeout = v
+		}
+		if v := strings.TrimSpace(step.PasswordEnv); v != "" {
+			merged.PasswordEnv = v
+		}
+	}
+	spec.User = strings.TrimSpace(merged.User)
+	if spec.User == "" {
+		return BecomeSpecConfig{}, false, fmt.Errorf("account %q become.user is required", a.ID)
+	}
+	spec.Mode = strings.ToLower(strings.TrimSpace(merged.Mode))
+	if spec.Mode == "" {
+		spec.Mode = BecomeModeSu
+	}
+	if spec.Mode != BecomeModeSu {
+		return BecomeSpecConfig{}, false, fmt.Errorf("account %q become.mode %q is not supported (only %q)",
+			a.ID, spec.Mode, BecomeModeSu)
+	}
+	spec.PromptRegex = strings.TrimSpace(merged.PromptRegex)
+	if spec.PromptRegex == "" {
+		spec.PromptRegex = DefaultBecomePrompt
+	}
+	if _, err := regexp.Compile(spec.PromptRegex); err != nil {
+		return BecomeSpecConfig{}, false, fmt.Errorf("account %q become.prompt_regex: %w", a.ID, err)
+	}
+	spec.Timeout = DefaultBecomeTimeout
+	if raw := strings.TrimSpace(merged.PromptTimeout); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil {
+			return BecomeSpecConfig{}, false, fmt.Errorf("account %q become.prompt_timeout: %w", a.ID, err)
+		}
+		if d < MinBecomeTimeout || d > MaxBecomeTimeout {
+			return BecomeSpecConfig{}, false, fmt.Errorf("account %q become.prompt_timeout must be %s-%s, got %s",
+				a.ID, MinBecomeTimeout, MaxBecomeTimeout, d)
+		}
+		spec.Timeout = d
+	}
+	spec.PasswordEnv = strings.TrimSpace(merged.PasswordEnv)
+	return spec, true, nil
+}
+
+// BecomeSpecConfig is the resolved, transport-independent become request
+// produced by EffectiveBecome. The domain layer converts it to its own
+// spec so config types never leak into transport code.
+type BecomeSpecConfig struct {
+	User        string
+	Mode        string
+	PromptRegex string
+	Timeout     time.Duration
+	PasswordEnv string
+}
+
+// NeedsBecomePassword reports whether resolving this spec can require a
+// password from the user. It is false when su cannot prompt: the login
+// user is already the target, or the login user is root (pam_rootok
+// authorises su with no password at all).
+func (s BecomeSpecConfig) NeedsBecomePassword(loginUser string) bool {
+	target := strings.TrimSpace(s.User)
+	login := strings.TrimSpace(loginUser)
+	if target == "" || login == "" {
+		return true
+	}
+	if strings.EqualFold(target, login) {
+		return false
+	}
+	return !loginUsesRootok(login)
+}
+
+// loginUsesRootok reports whether su from this login user is authorised by
+// pam_rootok, which skips the password prompt whenever the calling uid is
+// 0. That covers root -> root and root -> any other user.
+func loginUsesRootok(loginUser string) bool {
+	return strings.TrimSpace(loginUser) == "root"
+}
 
 // EffectiveKeepAliveInterval resolves the account's keep-alive setting:
 // unset means the default, 0 means disabled, otherwise the configured
@@ -214,6 +362,80 @@ func displayLocal(value string) string {
 	return value
 }
 
+// WebConfig is the non-secret web tier configuration reserved for a
+// future net/http UI. Phase 0 only parses and validates it; no HTTP code
+// reads it yet.
+type WebConfig struct {
+	// Addr is the listen address, e.g. ":8443".
+	Addr string `yaml:"addr,omitempty"`
+	// TLSCertFile and TLSKeyFile are the TLS certificate and key paths.
+	// Either both are set (TLS on) or both are empty (generated
+	// self-signed cert, unless AllowPlainHTTP opts into plain HTTP).
+	TLSCertFile string `yaml:"tls_cert_file,omitempty"`
+	TLSKeyFile  string `yaml:"tls_key_file,omitempty"`
+	// BrowseTimeoutSecs bounds remote directory listings in seconds.
+	BrowseTimeoutSecs int `yaml:"browse_timeout_secs,omitempty"`
+	// Workers and Compare seed the transfer worker and parallel compare
+	// connection counts when flags do not override them.
+	Workers int `yaml:"workers,omitempty"`
+	Compare int `yaml:"compare,omitempty"`
+	// AllowPlainHTTP opts into plain HTTP when no TLS cert/key is
+	// configured. Default is false: without configured cert/key the
+	// server generates a self-signed cert. Plain HTTP sends the login
+	// token and session cookie unencrypted — LAN-only at most.
+	AllowPlainHTTP bool `yaml:"allow_plain_http,omitempty"`
+}
+
+// Web defaults for a future net/http tier. BrowseTimeoutSecs is
+// deliberately generous: listings cross the network per directory.
+const (
+	DefaultWebAddr              = ":8443"
+	DefaultWebBrowseTimeoutSecs = 30
+	DefaultWebWorkers           = 4
+	DefaultWebCompare           = 4
+)
+
+// WithDefaults returns the config with zero values replaced by defaults.
+func (w WebConfig) WithDefaults() WebConfig {
+	if strings.TrimSpace(w.Addr) == "" {
+		w.Addr = DefaultWebAddr
+	}
+	if w.BrowseTimeoutSecs == 0 {
+		w.BrowseTimeoutSecs = DefaultWebBrowseTimeoutSecs
+	}
+	if w.Workers == 0 {
+		w.Workers = DefaultWebWorkers
+	}
+	if w.Compare == 0 {
+		w.Compare = DefaultWebCompare
+	}
+	return w
+}
+
+// Validate checks the web section. Zero values are valid here (they mean
+// "use defaults"); out-of-range or half-configured TLS settings are not.
+func (w WebConfig) Validate() error {
+	w = w.WithDefaults()
+	if _, _, err := net.SplitHostPort(w.Addr); err != nil {
+		return fmt.Errorf("web.addr %q must be a valid host:port: %w", w.Addr, err)
+	}
+	certSet := strings.TrimSpace(w.TLSCertFile) != ""
+	keySet := strings.TrimSpace(w.TLSKeyFile) != ""
+	if certSet != keySet {
+		return fmt.Errorf("web.tls_cert_file and web.tls_key_file must be set together")
+	}
+	if w.BrowseTimeoutSecs < 1 || w.BrowseTimeoutSecs > 600 {
+		return fmt.Errorf("web.browse_timeout_secs must be 1-600 seconds, got %d", w.BrowseTimeoutSecs)
+	}
+	if w.Workers < 1 || w.Workers > 64 {
+		return fmt.Errorf("web.workers must be 1-64, got %d", w.Workers)
+	}
+	if w.Compare < 1 || w.Compare > 64 {
+		return fmt.Errorf("web.compare must be 1-64, got %d", w.Compare)
+	}
+	return nil
+}
+
 // Task is a named ordered set of remote commands (a run configuration),
 // e.g. build on one account then restart a service on another. Steps run
 // sequentially in order; a failing step stops the run unless OnError is
@@ -238,6 +460,12 @@ type TaskStep struct {
 	Shell     string `yaml:"shell,omitempty"`
 	Upload    string `yaml:"upload,omitempty"`
 	Remote    string `yaml:"remote,omitempty"`
+	// Become opts this run step into running as another user. Nil means
+	// the step runs as the account's login user; a non-nil block is
+	// active when it names a user or sets enabled: true, so root is
+	// never accidental. Settings omitted here fall back to the
+	// account's become block.
+	Become *BecomeConfig `yaml:"become,omitempty"`
 }
 
 // Step kinds. A step is an upload step when Upload is set, otherwise a
@@ -283,6 +511,12 @@ func (s TaskStep) Validate(account Account, taskID string, index int) error {
 		if strings.TrimSpace(s.Workdir) != "" || strings.TrimSpace(s.Shell) != "" {
 			return fmt.Errorf("%s: workdir/shell apply to run steps only", prefix)
 		}
+		if s.Become != nil {
+			// Uploads go through the SFTP subsystem, which runs as the
+			// login user server-side: there is no escalation point, so a
+			// become block here would silently do nothing.
+			return fmt.Errorf("%s: become applies to run steps only", prefix)
+		}
 		switch strings.ToLower(strings.TrimSpace(account.Protocol)) {
 		case "sftp", "ftp", "ftps":
 		default:
@@ -298,6 +532,26 @@ func (s TaskStep) Validate(account Account, taskID string, index int) error {
 		return fmt.Errorf("%s: account %q uses %q, only sftp accounts can run commands",
 			prefix, account.ID, account.Protocol)
 	}
+	return s.validateStepBecome(account, prefix)
+}
+
+// validateStepBecome checks a run step's become block against the account
+// defaults. A block that neither names a user nor opts in is a mistake, not
+// a no-op, so it is rejected rather than silently ignored.
+func (s TaskStep) validateStepBecome(account Account, prefix string) error {
+	if s.Become == nil {
+		return nil
+	}
+	if !StepBecomeActive(s.Become) {
+		return fmt.Errorf("%s.become needs user or enabled: true", prefix)
+	}
+	if _, _, err := account.EffectiveBecome(s.Become); err != nil {
+		return fmt.Errorf("%s.become: %w", prefix, err)
+	}
+	// A missing password is not an error: secrets.yaml or the interactive
+	// prompt can still supply it at run time, and both pam_rootok cases
+	// (login user is already the target, or the login user is root) never
+	// need one at all.
 	return nil
 }
 
@@ -311,6 +565,21 @@ func (t Task) ContinueOnError() bool {
 // ValidateTasks checks task ids, steps, and referenced accounts. Remote
 // execution needs a shell, so only SFTP accounts are accepted.
 func (c *Config) ValidateTasks() error {
+	// Account become blocks are validated once here, not per step, so a
+	// typo in the account defaults fails even when no step opts in yet.
+	for i := range c.Accounts {
+		account := &c.Accounts[i]
+		if !StepBecomeActive(&account.Become) {
+			continue
+		}
+		if _, _, err := account.EffectiveBecome(&account.Become); err != nil {
+			return fmt.Errorf("accounts[%d]: %w", i, err)
+		}
+		if !strings.EqualFold(account.Protocol, "sftp") {
+			return fmt.Errorf("account %q: become requires an sftp account, not %q",
+				account.ID, account.Protocol)
+		}
+	}
 	seen := map[string]bool{}
 	for i := range c.Tasks {
 		task := &c.Tasks[i]
@@ -399,8 +668,17 @@ func Load(path string) (*Config, error) {
 }
 
 // Save marshals the config back to YAML and writes it to path,
-// creating parent directories as needed.
+// creating parent directories as needed. It holds the advisory config
+// lock while writing. Note that Save rewrites the file from the marshaled
+// struct: YAML comments and formatting in the original file are lost.
+// That behavior is kept deliberately so later web-tier writes stay
+// byte-identical to TUI writes.
 func (c *Config) Save(path string) error {
+	lock, err := Lock(path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lock.Unlock() }()
 	path = ExpandPath(path)
 	data, err := yaml.Marshal(c)
 	if err != nil {

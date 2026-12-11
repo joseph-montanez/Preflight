@@ -1,0 +1,3 @@
+# Static known_hosts fixture for host-key verification tests.
+# Host: fixture.example (ed25519 test key, no real infrastructure).
+fixture.example ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOgUHPXzTuRhjvrOe4KjClZfSnOKho9veoziMFVbUNZz

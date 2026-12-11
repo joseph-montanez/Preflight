@@ -310,12 +310,12 @@ func TestPathInputSearchResults(t *testing.T) {
 	if len(mm.results) == 0 {
 		t.Fatal("expected live search results for 'api'")
 	}
-	if mm.results[0].path != "api" {
-		t.Fatalf("first result = %q, want api", mm.results[0].path)
+	if mm.results[0].Path != "api" {
+		t.Fatalf("first result = %q, want api", mm.results[0].Path)
 	}
 	found := false
 	for _, r := range mm.results {
-		if r.path == "shared/apicore" {
+		if r.Path == "shared/apicore" {
 			found = true
 		}
 	}
@@ -333,8 +333,8 @@ func TestPathInputSearchResults(t *testing.T) {
 	if mm.inputMode {
 		t.Fatal("input should close after jumping to result")
 	}
-	if mm.current != filepath.Join(root, mm.results[1].path) {
-		t.Fatalf("jumped to %q, want %q", mm.current, filepath.Join(root, mm.results[1].path))
+	if mm.current != filepath.Join(root, mm.results[1].Path) {
+		t.Fatalf("jumped to %q, want %q", mm.current, filepath.Join(root, mm.results[1].Path))
 	}
 }
 
@@ -355,7 +355,7 @@ func TestPathInputRankingTrailingSlash(t *testing.T) {
 	}
 	mm := m.(Model)
 	// The actions folder itself must be first, despite the trailing slash.
-	if len(mm.results) == 0 || mm.results[0].path != "kiosks/public_html/actions" {
+	if len(mm.results) == 0 || mm.results[0].Path != "kiosks/public_html/actions" {
 		t.Fatalf("results[0] = %v, want the actions folder first (all: %v)", mm.results, mm.results)
 	}
 }
@@ -369,10 +369,10 @@ func TestPathInputRankingPrefixOverSubstring(t *testing.T) {
 	m = sendKey(m, "api")
 	mm := m.(Model)
 	// exact name > name prefix > segment > plain substring
-	if len(mm.results) < 3 || mm.results[0].path != "api" || mm.results[1].path != "shared/apicore" || mm.results[2].path != "api/cmd" {
+	if len(mm.results) < 3 || mm.results[0].Path != "api" || mm.results[1].Path != "shared/apicore" || mm.results[2].Path != "api/cmd" {
 		t.Fatalf("ranking wrong: %v", mm.results)
 	}
-	if mm.results[len(mm.results)-1].path != "rapid" {
+	if mm.results[len(mm.results)-1].Path != "rapid" {
 		t.Fatalf("plain substring should rank last: %v", mm.results)
 	}
 }

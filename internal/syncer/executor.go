@@ -44,6 +44,19 @@ type Executor struct {
 }
 
 func (e *Executor) Execute(ctx context.Context, items []*domain.SyncFileItem) error {
+	// Closing the transports on cancel unblocks in-flight operations, so
+	// a canceled run cannot hang on the FTP single connection or a pooled
+	// SFTP session. The executor never reuses the clients afterwards;
+	// callers treat a canceled Execute as terminal (their deferred Close
+	// runs again and is ignored).
+	stop := context.AfterFunc(ctx, func() {
+		for _, c := range e.allClients() {
+			if c != nil {
+				_ = c.Close()
+			}
+		}
+	})
+	defer stop()
 	deleteClient := e.Client
 	if len(e.Clients) > 0 {
 		deleteClient = e.Clients[0]
@@ -134,6 +147,21 @@ func (e *Executor) clientFor(i int) domain.RemoteClient {
 		return e.Clients[i%len(e.Clients)]
 	}
 	return e.Client
+}
+
+// allClients returns every transport the executor may use, deduplicated,
+// so cancellation can close each one exactly once.
+func (e *Executor) allClients() []domain.RemoteClient {
+	seen := map[domain.RemoteClient]bool{}
+	var out []domain.RemoteClient
+	for _, c := range append(append([]domain.RemoteClient{}, e.Clients...), e.Client) {
+		if c == nil || seen[c] {
+			continue
+		}
+		seen[c] = true
+		out = append(out, c)
+	}
+	return out
 }
 
 func (e *Executor) executeOne(ctx context.Context, client domain.RemoteClient, item *domain.SyncFileItem) error {

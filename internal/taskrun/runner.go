@@ -14,12 +14,15 @@
 package taskrun
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path"
+	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -100,30 +103,75 @@ func describeFailure(err error) string {
 // StepExecutor runs one step kind against an already-dialed client.
 // Display is the single-line header suffix shown as
 // `▸ [account] <display>`; Command is the greppable command recorded in
-// StepResult; Execute performs the step, streaming output to out.
+// StepResult; Execute performs the step, streaming output to out, aborting
+// promptly when ctx is canceled. The account is passed to every method so
+// executors can resolve account-level settings (become) without a second
+// lookup and so the recorded command matches what actually ran.
 type StepExecutor interface {
-	Display(step config.TaskStep) string
-	Command(step config.TaskStep) string
-	Execute(step config.TaskStep, client domain.RemoteClient, out io.Writer) error
+	Display(account config.Account, step config.TaskStep) string
+	Command(account config.Account, step config.TaskStep) string
+	Execute(ctx context.Context, account config.Account, step config.TaskStep, client domain.RemoteClient, out io.Writer) error
 }
 
-// commandExecutor runs run steps over domain.Execer (SFTP shell).
+// commandExecutor runs run steps over domain.Execer (SFTP shell), using
+// domain.BecomeExecer when the step opts in to running as another user.
 type commandExecutor struct{}
 
-func (commandExecutor) Display(step config.TaskStep) string {
-	return "$ " + commandExecutor{}.Command(step)
+func (commandExecutor) Display(account config.Account, step config.TaskStep) string {
+	return "$ " + commandExecutor{}.Command(account, step)
 }
 
-func (commandExecutor) Command(step config.TaskStep) string {
-	return ComposeCommand(step.Workdir, step.Run, step.Shell)
-}
-
-func (commandExecutor) Execute(step config.TaskStep, client domain.RemoteClient, out io.Writer) error {
-	execer, ok := client.(domain.Execer)
-	if !ok {
-		return fmt.Errorf("account %q cannot run commands (no shell)", step.AccountID)
+// Command renders the command line for the run log. When the step becomes
+// another user it records the su invocation, so a privileged step is
+// visible in the log; the password is never part of it.
+func (commandExecutor) Command(account config.Account, step config.TaskStep) string {
+	command := ComposeCommand(step.Workdir, step.Run, step.Shell)
+	spec, enabled, err := account.EffectiveBecome(step.Become)
+	if err != nil || !enabled {
+		return command
 	}
-	return execer.Exec(ComposeCommand(step.Workdir, step.Run, step.Shell), out, out)
+	// Deliberately not quoting: this is a log line, not a shell command.
+	return fmt.Sprintf("su -l %s -c '%s'", spec.User, command)
+}
+
+func (commandExecutor) Execute(ctx context.Context, account config.Account, step config.TaskStep, client domain.RemoteClient, out io.Writer) error {
+	command := ComposeCommand(step.Workdir, step.Run, step.Shell)
+	spec, enabled, err := account.EffectiveBecome(step.Become)
+	if err != nil {
+		return err
+	}
+	if !enabled {
+		execer, ok := client.(domain.Execer)
+		if !ok {
+			return fmt.Errorf("account %q cannot run commands (no shell)", step.AccountID)
+		}
+		return execer.Exec(ctx, command, out, out)
+	}
+	becomeExecer, ok := client.(domain.BecomeExecer)
+	if !ok {
+		return fmt.Errorf("account %q cannot run commands as %q (transport has no become support)",
+			step.AccountID, spec.User)
+	}
+	// An empty secret lets the transport resolve it through its own prompt
+	// chain (stored become_password, password_env, or an interactive ask).
+	return becomeExecer.ExecBecome(ctx, toDomainBecomeSpec(spec), "", command, out, out)
+}
+
+// toDomainBecomeSpec converts the resolved config type into the
+// transport-facing domain type, so config types never reach the transport.
+func toDomainBecomeSpec(spec config.BecomeSpecConfig) domain.BecomeSpec {
+	prompt, err := regexp.Compile(spec.PromptRegex)
+	if err != nil {
+		// EffectiveBecome already validated it; a nil pattern makes the
+		// transport report a clear error rather than panicking.
+		prompt = nil
+	}
+	return domain.BecomeSpec{
+		User:    spec.User,
+		Mode:    spec.Mode,
+		Prompt:  prompt,
+		Timeout: spec.Timeout,
+	}
 }
 
 // uploadExecutor streams one local file to an absolute remote path.
@@ -131,22 +179,25 @@ type uploadExecutor struct {
 	openLocal OpenFunc
 }
 
-func (u uploadExecutor) Display(step config.TaskStep) string {
-	return u.Command(step)
+func (u uploadExecutor) Display(account config.Account, step config.TaskStep) string {
+	return u.Command(account, step)
 }
 
-func (uploadExecutor) Command(step config.TaskStep) string {
+func (uploadExecutor) Command(_ config.Account, step config.TaskStep) string {
 	return fmt.Sprintf("↑ %s → %s", strings.TrimSpace(step.Upload), strings.TrimSpace(step.Remote))
 }
 
-func (u uploadExecutor) Execute(step config.TaskStep, client domain.RemoteClient, out io.Writer) error {
+func (u uploadExecutor) Execute(ctx context.Context, _ config.Account, step config.TaskStep, client domain.RemoteClient, out io.Writer) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	localPath := config.ExpandPath(strings.TrimSpace(step.Upload))
 	remotePath := strings.TrimSpace(step.Remote)
 	open := u.openLocal
 	if open == nil {
 		open = func(p string) (LocalFile, error) { return os.Open(p) }
 	}
-	written, err := uploadFile(client, open, localPath, remotePath)
+	written, err := uploadFile(ctx, client, open, localPath, remotePath)
 	if err != nil {
 		return err
 	}
@@ -156,7 +207,11 @@ func (u uploadExecutor) Execute(step config.TaskStep, client domain.RemoteClient
 
 // uploadFile streams localPath to remotePath: ensure the parent dir,
 // write (atomically via tmp+rename when supported), restore mtime.
-func uploadFile(client domain.RemoteClient, open OpenFunc, localPath, remotePath string) (int64, error) {
+// Canceling ctx aborts between transport calls with ctx.Err().
+func uploadFile(ctx context.Context, client domain.RemoteClient, open OpenFunc, localPath, remotePath string) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	if dir := path.Dir(remotePath); dir != "" && dir != "." {
 		if err := client.MkdirAll(dir); err != nil {
 			return 0, fmt.Errorf("create remote dir %s: %w", dir, err)
@@ -164,8 +219,12 @@ func uploadFile(client domain.RemoteClient, open OpenFunc, localPath, remotePath
 	}
 	if renamer, ok := client.(domain.RenameCapable); ok {
 		tmp := remotePath + ".preflight-tmp"
-		mtime, n, err := writeTarget(client, open, localPath, tmp)
+		mtime, n, err := writeTarget(ctx, client, open, localPath, tmp)
 		if err != nil {
+			return n, err
+		}
+		if err := ctx.Err(); err != nil {
+			_ = client.Remove(tmp)
 			return n, err
 		}
 		if err := renamer.Rename(tmp, remotePath); err != nil {
@@ -173,7 +232,7 @@ func uploadFile(client domain.RemoteClient, open OpenFunc, localPath, remotePath
 			// Some servers refuse rename-over-existing: retry as a direct
 			// write by reopening the source, keeping the rename error if
 			// the fallback fails too.
-			if _, n2, err2 := writeTarget(client, open, localPath, remotePath); err2 == nil {
+			if _, n2, err2 := writeTarget(ctx, client, open, localPath, remotePath); err2 == nil {
 				_ = restoreRemoteTime(client, remotePath, mtime)
 				return n2, nil
 			}
@@ -182,7 +241,7 @@ func uploadFile(client domain.RemoteClient, open OpenFunc, localPath, remotePath
 		_ = restoreRemoteTime(client, remotePath, mtime)
 		return n, nil
 	}
-	mtime, n, err := writeTarget(client, open, localPath, remotePath)
+	mtime, n, err := writeTarget(ctx, client, open, localPath, remotePath)
 	if err != nil {
 		return n, err
 	}
@@ -190,7 +249,10 @@ func uploadFile(client domain.RemoteClient, open OpenFunc, localPath, remotePath
 	return n, nil
 }
 
-func writeTarget(client domain.RemoteClient, open OpenFunc, localPath, target string) (time.Time, int64, error) {
+func writeTarget(ctx context.Context, client domain.RemoteClient, open OpenFunc, localPath, target string) (time.Time, int64, error) {
+	if err := ctx.Err(); err != nil {
+		return time.Time{}, 0, err
+	}
 	src, err := open(localPath)
 	if err != nil {
 		return time.Time{}, 0, fmt.Errorf("open local %s: %w", localPath, err)
@@ -240,18 +302,47 @@ type Runner struct {
 	Lookup  Lookup
 	Connect Connector
 	Open    OpenFunc
+	// OnStep, when non-nil, observes each step start with its index in
+	// task.Steps. It runs synchronously before the step header prints so
+	// callers can tag streamed output with the step index. Skipped steps
+	// never start.
+	OnStep func(index int, step config.TaskStep)
 }
 
 // Run executes the task's steps in order, streaming headers and command
 // output to out. Connections open lazily, at most one per account, and
 // close when the run ends. It returns one result per step (later steps are
 // marked skipped after a stop-on-error failure) and the first step error,
-// or nil when every step succeeded.
-func (r *Runner) Run(task config.Task, out io.Writer) ([]StepResult, error) {
+// or nil when every step succeeded. A canceled ctx stops the run after the
+// current step: later steps are marked skipped and the run returns
+// ctx.Err() (unless a step already failed, which takes precedence).
+// Cancellation closes every open connection so the FTP single connection
+// and pooled SFTP sessions cannot hang; the dial itself is not
+// context-abortable, so a cancel during Connect resolves once dial returns.
+func (r *Runner) Run(ctx context.Context, task config.Task, out io.Writer) ([]StepResult, error) {
 	results := make([]StepResult, 0, len(task.Steps))
 	conns := map[string]domain.RemoteClient{}
-	defer func() {
+	var mu sync.Mutex
+	snapshot := func() []domain.RemoteClient {
+		mu.Lock()
+		defer mu.Unlock()
+		out := make([]domain.RemoteClient, 0, len(conns))
 		for _, client := range conns {
+			out = append(out, client)
+		}
+		return out
+	}
+	// Unblock in-flight transport operations on cancel. Run steps also
+	// abort through Exec's own session close; this covers upload steps and
+	// scans that only check ctx at call boundaries.
+	stop := context.AfterFunc(ctx, func() {
+		for _, client := range snapshot() {
+			_ = client.Close()
+		}
+	})
+	defer stop()
+	defer func() {
+		for _, client := range snapshot() {
 			_ = client.Close()
 		}
 	}()
@@ -263,20 +354,44 @@ func (r *Runner) Run(task config.Task, out io.Writer) ([]StepResult, error) {
 			results = append(results, StepResult{Step: step, Skipped: true})
 			continue
 		}
+		if err := ctx.Err(); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			for j := i; j < len(task.Steps); j++ {
+				results = append(results, StepResult{Step: task.Steps[j], Skipped: true})
+			}
+			break
+		}
 		executor := executorFor(step, r.Open)
+		if r.OnStep != nil {
+			r.OnStep(i, step)
+		}
+		// Look the account up once: the header, the recorded command, and
+		// the executor all need it (become settings live on the account).
+		// A failed lookup is itself a step error.
+		account, lookupErr := r.Lookup(step.AccountID)
 		err := func() error {
-			account, err := r.Lookup(step.AccountID)
-			if err != nil {
-				return err
+			if lookupErr != nil {
+				return lookupErr
 			}
-			client, err := dial(conns, r.Connect, account)
-			if err != nil {
-				return err
+			mu.Lock()
+			client, ok := conns[account.ID]
+			mu.Unlock()
+			if !ok {
+				var err error
+				client, err = r.Connect(account)
+				if err != nil {
+					return err
+				}
+				mu.Lock()
+				conns[account.ID] = client
+				mu.Unlock()
 			}
-			fmt.Fprintf(out, "▸ [%s] %s\n", step.AccountID, executor.Display(step))
-			return executor.Execute(step, client, out)
+			fmt.Fprintf(out, "▸ [%s] %s\n", step.AccountID, executor.Display(account, step))
+			return executor.Execute(ctx, account, step, client, out)
 		}()
-		results = append(results, StepResult{Step: step, Command: executor.Command(step), Err: err})
+		results = append(results, StepResult{Step: step, Command: executor.Command(account, step), Err: err})
 		if err == nil {
 			fmt.Fprintf(out, "✓ step %d ok\n", i+1)
 			continue
@@ -299,20 +414,6 @@ func (r *Runner) Run(task config.Task, out io.Writer) ([]StepResult, error) {
 
 // Run executes the task's steps in order with the default OS filesystem.
 // It is a thin wrapper over Runner so existing callers stay unchanged.
-func Run(task config.Task, lookup Lookup, connect Connector, out io.Writer) ([]StepResult, error) {
-	return (&Runner{Lookup: lookup, Connect: connect}).Run(task, out)
-}
-
-// dial returns the cached connection for the account, opening it on first
-// use.
-func dial(conns map[string]domain.RemoteClient, connect Connector, account config.Account) (domain.RemoteClient, error) {
-	if client, ok := conns[account.ID]; ok {
-		return client, nil
-	}
-	client, err := connect(account)
-	if err != nil {
-		return nil, err
-	}
-	conns[account.ID] = client
-	return client, nil
+func Run(ctx context.Context, task config.Task, lookup Lookup, connect Connector, out io.Writer) ([]StepResult, error) {
+	return (&Runner{Lookup: lookup, Connect: connect}).Run(ctx, task, out)
 }

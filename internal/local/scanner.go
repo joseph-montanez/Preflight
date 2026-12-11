@@ -1,6 +1,7 @@
 package local
 
 import (
+	"context"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -10,15 +11,19 @@ import (
 	ignoreengine "preflight/internal/ignore"
 )
 
-func Scan(projectRoot, scope string, ignores *ignoreengine.Engine) (map[string]*domain.FileMeta, error) {
-	return ScanProgress(projectRoot, scope, ignores, nil)
+func Scan(ctx context.Context, projectRoot, scope string, ignores *ignoreengine.Engine) (map[string]*domain.FileMeta, error) {
+	return ScanProgress(ctx, projectRoot, scope, ignores, nil)
 }
 
 // ScanProgress is Scan with an optional per-file callback for progress
 // reporting. A scope may be a folder (scanned recursively, files keyed
 // by their path below the scope) or a single file (reported under the
-// empty name, so the planner resolves the scope path itself).
-func ScanProgress(projectRoot, scope string, ignores *ignoreengine.Engine, onFile func()) (map[string]*domain.FileMeta, error) {
+// empty name, so the planner resolves the scope path itself). A canceled
+// ctx aborts the walk with ctx.Err().
+func ScanProgress(ctx context.Context, projectRoot, scope string, ignores *ignoreengine.Engine, onFile func()) (map[string]*domain.FileMeta, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	scope = filepath.Clean(scope)
 	if scope == "." {
 		scope = ""
@@ -60,6 +65,9 @@ func ScanProgress(projectRoot, scope string, ignores *ignoreengine.Engine, onFil
 		return files, nil
 	}
 	err := filepath.WalkDir(scopeRoot, func(fullPath string, entry fs.DirEntry, walkErr error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if walkErr != nil {
 			return walkErr
 		}

@@ -174,3 +174,48 @@ func sendStepKey(e *stepEditor, s string) *stepEditor {
 	_ = updated
 	return e
 }
+
+func TestStepEditorPreservesBecome(t *testing.T) {
+	// Editing a step's other columns must not drop its escalation block:
+	// that would silently downgrade a privileged step to the login user.
+	become := &config.BecomeConfig{User: "root"}
+	steps := []config.TaskStep{
+		{AccountID: "a", Run: "systemctl restart php-fpm", Become: become},
+		{AccountID: "a", Run: "make build"},
+	}
+	e := newStepEditor(steps, []string{"a"})
+	// Change the first row's command, leaving the rest untouched.
+	e.rows[0].inputs[2].SetValue("systemctl reload php-fpm")
+
+	got, err := e.validSteps()
+	if err != nil {
+		t.Fatalf("validSteps: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("expected 2 steps, got %d", len(got))
+	}
+	if got[0].Become == nil || got[0].Become.User != "root" {
+		t.Fatalf("become was dropped from the edited step: %+v", got[0])
+	}
+	if got[0].Run != "systemctl reload php-fpm" {
+		t.Fatalf("command edit lost: %q", got[0].Run)
+	}
+	if got[1].Become != nil {
+		t.Fatalf("become leaked to an unrelated step: %+v", got[1])
+	}
+}
+
+func TestStepEditorRejectsBecomeOnUploadRow(t *testing.T) {
+	// Converting a privileged run step to an upload must fail loudly rather
+	// than silently keeping (or dropping) the become block.
+	e := newStepEditor([]config.TaskStep{{
+		AccountID: "a", Run: "id", Become: &config.BecomeConfig{User: "root"},
+	}}, []string{"a"})
+	e.rows[0].inputs[1].SetValue("dist/app.bin")
+	e.rows[0].inputs[2].SetValue("/srv/app.bin")
+	e.rows[0].inputs[4].SetValue(config.TaskStepUpload)
+
+	if _, err := e.validSteps(); err == nil {
+		t.Fatal("expected an error converting a become step to an upload")
+	}
+}

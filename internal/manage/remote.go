@@ -48,11 +48,8 @@ func (r *remoteCompleter) promptFor(accountID string) remote.SecretPrompt {
 	return func(label string) (string, error) {
 		if r.secrets != nil {
 			if stored, ok := r.secrets.Accounts[accountID]; ok {
-				if strings.Contains(label, "passphrase") && stored.Passphrase != "" {
-					return stored.Passphrase, nil
-				}
-				if stored.Password != "" {
-					return stored.Password, nil
+				if value, ok := stored.Lookup(label); ok {
+					return value, nil
 				}
 			}
 		}

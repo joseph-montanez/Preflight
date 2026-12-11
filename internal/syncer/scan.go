@@ -1,6 +1,7 @@
 package syncer
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -11,8 +12,8 @@ import (
 	ignoreengine "preflight/internal/ignore"
 )
 
-func ScanRemote(client domain.RemoteClient, projectRoot, scope string, ignores *ignoreengine.Engine, onFile func()) (map[string]*domain.FileMeta, error) {
-	return ScanRemoteMapped(client, projectRoot, scope, scope, ignores, onFile)
+func ScanRemote(ctx context.Context, client domain.RemoteClient, projectRoot, scope string, ignores *ignoreengine.Engine, onFile func()) (map[string]*domain.FileMeta, error) {
+	return ScanRemoteMapped(ctx, client, projectRoot, scope, scope, ignores, onFile)
 }
 
 // ScanRemoteMapped scans remoteScope below remoteRoot while applying ignore
@@ -20,8 +21,13 @@ func ScanRemote(client domain.RemoteClient, projectRoot, scope string, ignores *
 // A scope that is a single file is reported under the empty name, so the
 // planner resolves the scope path itself. A missing remote base yields an
 // empty map — the selection is simply new on the server (a new file to
-// upload, or a folder whose contents are all uploads).
-func ScanRemoteMapped(client domain.RemoteClient, remoteRoot, remoteScope, projectScope string, ignores *ignoreengine.Engine, onFile func()) (map[string]*domain.FileMeta, error) {
+// upload, or a folder whose contents are all uploads). A canceled ctx
+// aborts the scan with ctx.Err(); callers close the client on cancel so a
+// blocked transport cannot hang the scan.
+func ScanRemoteMapped(ctx context.Context, client domain.RemoteClient, remoteRoot, remoteScope, projectScope string, ignores *ignoreengine.Engine, onFile func()) (map[string]*domain.FileMeta, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	remoteScope = strings.Trim(strings.ReplaceAll(remoteScope, "\\", "/"), "/")
 	projectScope = strings.Trim(strings.ReplaceAll(projectScope, "\\", "/"), "/")
 	base := path.Clean(path.Join(remoteRoot, remoteScope))
@@ -45,11 +51,17 @@ func ScanRemoteMapped(client domain.RemoteClient, remoteRoot, remoteScope, proje
 	}
 	var walk func(current, scopedRel string) error
 	walk = func(current, scopedRel string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		entries, err := client.ReadDir(current)
 		if err != nil {
 			return err
 		}
 		for _, entry := range entries {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if entry.Name() == "." || entry.Name() == ".." {
 				continue
 			}

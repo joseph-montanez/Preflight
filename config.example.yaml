@@ -2,6 +2,21 @@
 # (list entry, search popup, remote edit). Plain command line, no shell:
 # quotes are honored, ~ is expanded. GUI editors that detach need a wait
 # flag (e.g. "code --wait"). Leave empty to disable the editor keys.
+# Web tier (`preflight -web`; the TUI ignores it). addr is the listen
+# address, tls_* enable TLS with that pair when both are set; with both
+# empty the server generates a self-signed cert (preflight-web.crt/.key
+# next to the config) unless allow_plain_http opts into plain HTTP.
+# browse_timeout_secs bounds remote directory listings, and workers /
+# compare seed the transfer and compare connection counts.
+web:
+  addr: ":8443"
+  tls_cert_file: ""
+  tls_key_file: ""
+  allow_plain_http: false
+  browse_timeout_secs: 30
+  workers: 4
+  compare: 4
+
 editor: "hx"
 
 accounts:
@@ -18,6 +33,19 @@ accounts:
     # Idle keep-alive, in seconds, for this account's connections
     # (SSH shell, SFTP, FTP/FTPS). Default 60; 0 disables.
     keepalive_interval: 60
+    # Optional: let run steps run as another user through su's password
+    # prompt. Settings only — a task step must opt in with its own
+    # `become: {user: ...}`, so nothing runs as root by accident. The
+    # password comes from secrets.yaml (accounts.<id>.become_password) or
+    # from `password_env`, never from this file. Sync/upload/download
+    # always run as the login user above.
+    #
+    # become:
+    #   user: "root"
+    #   mode: "su"                      # optional; empty defaults to su
+    #   prompt_regex: "(?i)password:"   # override for a localised su
+    #   prompt_timeout: "10s"
+    #   password_env: "PREFLIGHT_BECOME_PASSWORD"
 
   - id: "legacy-ftps"
     name: "Legacy FTPS"
@@ -79,3 +107,22 @@ tasks:
         remote: "/opt/apiv2/apiv2.bin"
       - account_id: "prod-web"
         run: "systemctl --user start apiv2"
+  - id: "install-apiv2"
+    name: "Stage as deploy, install as root"
+    on_error: "stop"
+    steps:
+      # Staging upload runs as the login user: sync/upload have no
+      # privilege escalation, by design.
+      - account_id: "prod-web"
+        upload: "dist/apiv2.bin"
+        remote: "/home/deploy/staging/apiv2.bin"
+      # This step only opts in to su-to-root. Password comes from
+      # secrets.yaml (accounts.prod-web.become_password) or password_env.
+      - account_id: "prod-web"
+        become:
+          user: "root"
+        run: "install -o www-data -g www-data -m 755 /home/deploy/staging/apiv2.bin /opt/apiv2/apiv2.bin"
+      - account_id: "prod-web"
+        become:
+          user: "root"
+        run: "systemctl restart apiv2"

@@ -740,3 +740,52 @@ func TestListScrollsWithCursor(t *testing.T) {
 		t.Fatalf("rows hidden below should be counted:\n%s", view)
 	}
 }
+
+func TestAccountEditPreservesBecome(t *testing.T) {
+	// The account form has no become fields, so editing an unrelated column
+	// must carry the stored block over. Dropping it would silently remove
+	// the account's privilege escalation — a security-relevant downgrade,
+	// since the step would then run as the login user.
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	cfg := &config.Config{Accounts: []config.Account{{
+		ID: "vm", Name: "VM", Protocol: "sftp", Host: "1.2.3.4", Port: 22,
+		Auth: config.Auth{Type: "key", Username: "kiosks", KeyPath: "~/.ssh/k"},
+		Become: config.BecomeConfig{
+			User: "root", Mode: "su", PromptTimeout: "10s", PasswordEnv: "ROOT_PW",
+		},
+	}}}
+
+	m := send(New(cfg, path), tea.WindowSizeMsg{Width: 100, Height: 40})
+	m = sendKey(m, "enter") // open the account form on the first row
+	if m.(Model).form == nil {
+		t.Fatal("expected the account form to open")
+	}
+	// Rename only; become is untouched because the form has no field for it.
+	form := m.(Model).form
+	form.setValue(form.byTagIdx("name"), "VM renamed")
+	m = sendKey(m, "enter")
+	if m.(Model).form != nil {
+		t.Fatalf("form did not close: %v", m.(Model).form.status)
+	}
+
+	saved := m.(Model).cfg.Accounts[0]
+	if saved.Name != "VM renamed" {
+		t.Fatalf("edit did not apply: %+v", saved)
+	}
+	if saved.Become.User != "root" || saved.Become.PasswordEnv != "ROOT_PW" {
+		t.Fatalf("become dropped by an unrelated edit: %+v", saved.Become)
+	}
+
+	// And it survives the round-trip through disk.
+	reloaded, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	acc, err := reloaded.Account("vm")
+	if err != nil {
+		t.Fatalf("account missing: %v", err)
+	}
+	if acc.Become.User != "root" || acc.Become.PromptTimeout != "10s" {
+		t.Fatalf("become lost on disk: %+v", acc.Become)
+	}
+}

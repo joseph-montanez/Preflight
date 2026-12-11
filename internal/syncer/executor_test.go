@@ -372,7 +372,7 @@ func TestPlannerMultiScopeSetsItemScopes(t *testing.T) {
 		Diff:    diffengine.NewEngine(),
 		Scopes:  []string{"a", "b"},
 	}
-	items, err := p.Build()
+	items, err := p.Build(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -409,7 +409,7 @@ func TestPlannerResolvesDifferentRemoteMappings(t *testing.T) {
 		Client: newMemClient(),
 		Diff:   diffengine.NewEngine(),
 	}
-	items, err := p.Build()
+	items, err := p.Build(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -439,7 +439,7 @@ func TestPlannerKeepsSelectionSuffixWithinMapping(t *testing.T) {
 		Diff:    diffengine.NewEngine(),
 		Scopes:  []string{"public/assets"},
 	}
-	items, err := p.Build()
+	items, err := p.Build(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -17,14 +17,14 @@ func TestSearchFindsFiles(t *testing.T) {
 	if len(mm.results) == 0 {
 		t.Fatal("expected search to find files")
 	}
-	if mm.results[0].path != "api/main.go" || mm.results[0].dir {
+	if mm.results[0].Path != "api/main.go" || mm.results[0].Dir {
 		t.Fatalf("results[0] = %+v, want api/main.go file", mm.results[0])
 	}
 	// Dirs rank before files within the same tier.
 	m = sendKey(New(root, ""), "/")
 	m = sendKey(m, "api")
 	mm = m.(Model)
-	if len(mm.results) < 2 || !mm.results[0].dir || mm.results[0].path != "api" {
+	if len(mm.results) < 2 || !mm.results[0].Dir || mm.results[0].Path != "api" {
 		t.Fatalf("folder should rank first: %+v", mm.results)
 	}
 }
@@ -53,7 +53,7 @@ func TestSearchIndexLoadsAsynchronously(t *testing.T) {
 
 	updated, _ = mm.Update(cmd())
 	mm = updated.(Model)
-	if len(mm.results) == 0 || mm.results[0].path != "kiosks/public_html/actions" {
+	if len(mm.results) == 0 || mm.results[0].Path != "kiosks/public_html/actions" {
 		t.Fatalf("results after indexing = %+v, want abbreviated folder match", mm.results)
 	}
 }
@@ -70,7 +70,7 @@ func TestSearchOrderedExtensionAndContentsFilters(t *testing.T) {
 	m := sendKey(New(root, ""), "/")
 	m = sendKey(m, "actions/ | %ext *.php | %contents: machines_demo")
 	mm := m.(Model)
-	if len(mm.results) != 1 || mm.results[0].path != "kiosks/public_html/actions/machine.php" || mm.results[0].dir {
+	if len(mm.results) != 1 || mm.results[0].Path != "kiosks/public_html/actions/machine.php" || mm.results[0].Dir {
 		t.Fatalf("filtered results = %+v, want only machine.php", mm.results)
 	}
 }
@@ -87,7 +87,7 @@ func TestSearchExplicitStageAfterTypeFilter(t *testing.T) {
 		t.Fatal("expected an actions folder result")
 	}
 	for _, result := range mm.results {
-		if !result.dir {
+		if !result.Dir {
 			t.Fatalf("type filter returned file %+v", result)
 		}
 	}
@@ -133,7 +133,7 @@ func TestSearchAltMMarksFolderWithoutDescend(t *testing.T) {
 		m = sendKey(m, r)
 	}
 	mm := m.(Model)
-	if len(mm.results) == 0 || mm.results[0].path != "kiosks/public_html/actions" {
+	if len(mm.results) == 0 || mm.results[0].Path != "kiosks/public_html/actions" {
 		t.Fatalf("results = %+v, want the actions folder", mm.results)
 	}
 	updated, _ := mm.Update(altKey("m"))
@@ -178,7 +178,7 @@ func TestSearchAltMKeepsSpaceTyping(t *testing.T) {
 	if mm.input.Value() != "my file" {
 		t.Fatalf("query = %q, want space preserved in query", mm.input.Value())
 	}
-	if len(mm.results) != 1 || mm.results[0].path != "my file.txt" {
+	if len(mm.results) != 1 || mm.results[0].Path != "my file.txt" {
 		t.Fatalf("results = %+v, want [my file.txt]", mm.results)
 	}
 	updated, _ := mm.Update(altKey("m"))
@@ -232,10 +232,10 @@ func TestSearchJKTypeInQueryAndAltMMarksHighlighted(t *testing.T) {
 	}
 	updated, _ := mm.Update(altKey("m"))
 	mm = updated.(Model)
-	if !mm.marked[mm.results[1].path] {
-		t.Fatalf("alt+m must mark the highlighted result %q, got %v", mm.results[1].path, mm.marked)
+	if !mm.marked[mm.results[1].Path] {
+		t.Fatalf("alt+m must mark the highlighted result %q, got %v", mm.results[1].Path, mm.marked)
 	}
-	if mm.marked[mm.results[0].path] {
+	if mm.marked[mm.results[0].Path] {
 		t.Fatalf("first result must not be marked: %v", mm.marked)
 	}
 }

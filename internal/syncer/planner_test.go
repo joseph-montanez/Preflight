@@ -2,6 +2,8 @@ package syncer
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"io"
 	"io/fs"
 	"os"
@@ -91,7 +93,7 @@ func TestPlannerParallelCompare(t *testing.T) {
 		CompareClients: clients,
 	}
 	start := time.Now()
-	items, err := p.Build()
+	items, err := p.Build(context.Background())
 	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatal(err)
@@ -123,7 +125,7 @@ func TestPlannerSingleClientFallback(t *testing.T) {
 		Client:  client,
 		Diff:    diffengine.NewEngine(),
 	}
-	items, err := p.Build()
+	items, err := p.Build(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -303,7 +305,7 @@ func TestPlannerFileScopeIdentical(t *testing.T) {
 		Diff:   diffengine.NewEngine(),
 		Scopes: []string{"public/img/logo.png"},
 	}
-	items, err := p.Build()
+	items, err := p.Build(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -338,7 +340,7 @@ func TestPlannerFileScopeNewRemote(t *testing.T) {
 		Diff:   diffengine.NewEngine(),
 		Scopes: []string{"public/new.txt"},
 	}
-	items, err := p.Build()
+	items, err := p.Build(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -369,7 +371,7 @@ func TestPlannerFileScopeDeletedLocal(t *testing.T) {
 		Diff:   diffengine.NewEngine(),
 		Scopes: []string{"public/deleted.txt"},
 	}
-	items, err := p.Build()
+	items, err := p.Build(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -399,7 +401,7 @@ func TestPlannerMultiScopeSkipsUnmapped(t *testing.T) {
 		Diff:   diffengine.NewEngine(),
 		Scopes: []string{"public/app.js", "unmapped/skip.txt"},
 	}
-	items, err := p.Build()
+	items, err := p.Build(context.Background())
 	if err != nil {
 		t.Fatalf("Build() error = %v", err)
 	}
@@ -431,7 +433,7 @@ func TestPlannerSingleScopeUnmappedErrors(t *testing.T) {
 		Diff:   diffengine.NewEngine(),
 		Scopes: []string{"unmapped/skip.txt"},
 	}
-	_, err := p.Build()
+	_, err := p.Build(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "not covered by a path_mapping") {
 		t.Fatalf("expected error containing 'not covered by a path_mapping', got %v", err)
 	}
@@ -454,9 +456,22 @@ func TestPlannerMultiScopeAllUnmappedErrors(t *testing.T) {
 		Diff:   diffengine.NewEngine(),
 		Scopes: []string{"unmapped/a.txt", "unmapped/b.txt"},
 	}
-	_, err := p.Build()
+	_, err := p.Build(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "no selected paths are covered by a path_mapping") {
 		t.Fatalf("expected error containing 'no selected paths are covered by a path_mapping', got %v", err)
 	}
 }
 
+func TestPlannerBuildCanceledContext(t *testing.T) {
+	dir := t.TempDir()
+	p := &Planner{
+		Project: config.Project{LocalRoot: dir, RemoteRoot: "/srv", DefaultDiffMode: "text"},
+		Client:  newMemClient(),
+		Diff:    diffengine.NewEngine(),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := p.Build(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Build with canceled ctx = %v, want context.Canceled", err)
+	}
+}

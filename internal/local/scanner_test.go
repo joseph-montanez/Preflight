@@ -1,6 +1,7 @@
 package local
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -10,7 +11,7 @@ func TestScanProgressNonExistentScope(t *testing.T) {
 	dir := t.TempDir()
 
 	// Scope does not exist locally (e.g. deleted file)
-	files, err := ScanProgress(dir, "deleted_file.txt", nil, nil)
+	files, err := ScanProgress(context.Background(), dir, "deleted_file.txt", nil, nil)
 	if err != nil {
 		t.Fatalf("unexpected error for non-existent scope: %v", err)
 	}
@@ -26,7 +27,7 @@ func TestScanProgressSingleFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	files, err := ScanProgress(dir, "app.go", nil, nil)
+	files, err := ScanProgress(context.Background(), dir, "app.go", nil, nil)
 	if err != nil {
 		t.Fatalf("ScanProgress: %v", err)
 	}

@@ -2,6 +2,7 @@ package taskrun
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -40,7 +41,10 @@ func (f *fakeClient) MkdirAll(string) error { return nil }
 func (f *fakeClient) FastHash(string) (string, error) {
 	return "", domain.ErrFastHashUnsupported
 }
-func (f *fakeClient) Exec(command string, stdout, stderr io.Writer) error {
+func (f *fakeClient) Exec(ctx context.Context, command string, stdout, stderr io.Writer) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	f.commands = append(f.commands, command)
 	if f.output != "" {
 		_, _ = io.WriteString(stdout, f.output)
@@ -58,7 +62,10 @@ type scriptClient struct {
 	errs map[string]error
 }
 
-func (s *scriptClient) Exec(command string, stdout, stderr io.Writer) error {
+func (s *scriptClient) Exec(ctx context.Context, command string, stdout, stderr io.Writer) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	s.commands = append(s.commands, command)
 	for substr, err := range s.errs {
 		if strings.Contains(command, substr) {
@@ -246,7 +253,7 @@ func TestRunStopOnFirstFailure(t *testing.T) {
 		{AccountID: "kiosks", Run: "echo never"},
 	}}
 	var out bytes.Buffer
-	results, err := Run(task, r.lookup, r.connect, &out)
+	results, err := Run(context.Background(), task, r.lookup, r.connect, &out)
 	if err == nil {
 		t.Fatal("Run should return the first step error")
 	}
@@ -285,7 +292,7 @@ func TestRunContinueOnError(t *testing.T) {
 		{AccountID: "a", Run: "good two"},
 	}}
 	var out bytes.Buffer
-	results, err := Run(task, r.lookup, r.connect, &out)
+	results, err := Run(context.Background(), task, r.lookup, r.connect, &out)
 	if err == nil {
 		t.Fatal("Run should return the first error even when continuing")
 	}
@@ -307,7 +314,7 @@ func TestRunOpensOneConnectionPerAccount(t *testing.T) {
 		{AccountID: "a", Run: "three"},
 	}}
 	var out bytes.Buffer
-	if _, err := Run(task, r.lookup, r.connect, &out); err != nil {
+	if _, err := Run(context.Background(), task, r.lookup, r.connect, &out); err != nil {
 		t.Fatal(err)
 	}
 	if r.dials["a"] != 1 || r.dials["b"] != 1 {
@@ -320,7 +327,7 @@ func TestRunLookupFailure(t *testing.T) {
 		lookupErr: errors.New(`account "ghost" not found`)}
 	task := config.Task{ID: "x", Steps: []config.TaskStep{{AccountID: "ghost", Run: "y"}}}
 	var out bytes.Buffer
-	results, err := Run(task, r.lookup, r.connect, &out)
+	results, err := Run(context.Background(), task, r.lookup, r.connect, &out)
 	if err == nil || len(results) != 1 || results[0].Err == nil {
 		t.Fatalf("lookup failure should fail the step: %+v, %v", results, err)
 	}
@@ -334,7 +341,7 @@ func TestRunDialFailure(t *testing.T) {
 		failDial: map[string]error{"a": errors.New("connection refused")}}
 	task := config.Task{ID: "x", Steps: []config.TaskStep{{AccountID: "a", Run: "y"}}}
 	var out bytes.Buffer
-	if _, err := Run(task, r.lookup, r.connect, &out); err == nil {
+	if _, err := Run(context.Background(), task, r.lookup, r.connect, &out); err == nil {
 		t.Fatal("dial failure should fail the run")
 	}
 }
@@ -343,7 +350,7 @@ func TestRunRejectsShellLessClient(t *testing.T) {
 	r := &rig{byAccount: map[string]domain.RemoteClient{"ftp-ish": &shellLess{}}, dials: map[string]int{}}
 	task := config.Task{ID: "x", Steps: []config.TaskStep{{AccountID: "ftp-ish", Run: "y"}}}
 	var out bytes.Buffer
-	results, err := Run(task, r.lookup, r.connect, &out)
+	results, err := Run(context.Background(), task, r.lookup, r.connect, &out)
 	if err == nil || !strings.Contains(err.Error(), "no shell") {
 		t.Fatalf("shell-less client should error clearly: %+v, %v", results, err)
 	}
@@ -369,13 +376,36 @@ func TestExecutorFor(t *testing.T) {
 }
 
 func TestExecutorCommand(t *testing.T) {
+	acc := config.Account{ID: "a", Protocol: "sftp"}
 	run := config.TaskStep{AccountID: "a", Workdir: "apiv2", Run: "make build"}
-	if got := (commandExecutor{}).Command(run); got != "cd 'apiv2' && make build" {
+	if got := (commandExecutor{}).Command(acc, run); got != "cd 'apiv2' && make build" {
 		t.Fatalf("commandExecutor.Command = %q", got)
 	}
 	up := config.TaskStep{AccountID: "a", Upload: "dist/a", Remote: "/srv/a"}
-	if got := (uploadExecutor{}).Command(up); got != "↑ dist/a → /srv/a" {
+	if got := (uploadExecutor{}).Command(acc, up); got != "↑ dist/a → /srv/a" {
 		t.Fatalf("uploadExecutor.Command = %q", got)
+	}
+}
+
+func TestExecutorCommandRendersBecome(t *testing.T) {
+	// A privileged step must be visible in the run log, and the log line must
+	// never contain a password.
+	acc := config.Account{
+		ID: "a", Protocol: "sftp",
+		Auth:   config.Auth{Username: "deploy"},
+		Become: config.BecomeConfig{User: "root"},
+	}
+	step := config.TaskStep{
+		AccountID: "a", Run: "systemctl restart php-fpm",
+		Become: &config.BecomeConfig{User: "root"},
+	}
+	got := (commandExecutor{}).Command(acc, step)
+	want := "su -l root -c 'systemctl restart php-fpm'"
+	if got != want {
+		t.Fatalf("Command = %q, want %q", got, want)
+	}
+	if strings.Contains(strings.ToLower(got), "password") {
+		t.Fatalf("recorded command must not mention a password: %q", got)
 	}
 }
 
@@ -389,7 +419,7 @@ func TestRunUploadInterleaved(t *testing.T) {
 	}}
 	runner := &Runner{Lookup: r.lookup, Connect: r.connect, Open: openMem("binary-bytes")}
 	var out bytes.Buffer
-	results, err := runner.Run(task, &out)
+	results, err := runner.Run(context.Background(), task, &out)
 	if err != nil {
 		t.Fatalf("Run = %v, want nil", err)
 	}
@@ -435,7 +465,7 @@ func TestRunUploadMissingLocalStops(t *testing.T) {
 		return nil, os.ErrNotExist
 	}}
 	var out bytes.Buffer
-	results, err := runner.Run(task, &out)
+	results, err := runner.Run(context.Background(), task, &out)
 	if err == nil {
 		t.Fatal("Run should return the upload error")
 	}
@@ -457,7 +487,7 @@ func TestRunUploadFailureContinues(t *testing.T) {
 	}}
 	runner := &Runner{Lookup: r.lookup, Connect: r.connect, Open: openMem("x")}
 	var out bytes.Buffer
-	results, err := runner.Run(task, &out)
+	results, err := runner.Run(context.Background(), task, &out)
 	if err == nil {
 		t.Fatal("Run should return the first error even when continuing")
 	}
@@ -473,3 +503,146 @@ type failWriter struct {
 }
 
 func (f *failWriter) OpenWriter(string) (io.WriteCloser, error) { return nil, f.err }
+
+func TestRunCanceledContextSkipsAllSteps(t *testing.T) {
+	r := &rig{byAccount: map[string]domain.RemoteClient{"k": &fakeClient{}}, dials: map[string]int{}}
+	task := config.Task{ID: "deploy", Steps: []config.TaskStep{
+		{AccountID: "k", Run: "echo one"},
+		{AccountID: "k", Run: "echo two"},
+	}}
+	runner := &Runner{Lookup: r.lookup, Connect: r.connect}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var out bytes.Buffer
+	results, err := runner.Run(ctx, task, &out)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run with canceled ctx = %v, want context.Canceled", err)
+	}
+	if len(results) != 2 || !results[0].Skipped || !results[1].Skipped {
+		t.Fatalf("canceled run must skip every step: %+v", results)
+	}
+	if r.dials["k"] != 0 {
+		t.Fatalf("canceled run dialed %d times, want 0", r.dials["k"])
+	}
+}
+
+func TestCommandExecutorCanceledContext(t *testing.T) {
+	var out bytes.Buffer
+	err := (commandExecutor{}).Execute(canceledContext(), config.Account{ID: "k", Protocol: "sftp"},
+		config.TaskStep{AccountID: "k", Run: "x"}, &fakeClient{}, &out)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Execute with canceled ctx = %v, want context.Canceled", err)
+	}
+}
+
+func canceledContext() context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	return ctx
+}
+
+// becomeClient records become invocations and satisfies both transports.
+type becomeClient struct {
+	fakeClient
+	becomeSecret string
+	becomeUser   string
+	becomeErr    error
+}
+
+func (b *becomeClient) ExecBecome(ctx context.Context, spec domain.BecomeSpec, secret, command string, out, errout io.Writer) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	b.becomeUser = spec.User
+	b.becomeSecret = secret
+	if b.becomeErr != nil {
+		return b.becomeErr
+	}
+	_, _ = io.WriteString(out, command)
+	return nil
+}
+
+func TestCommandExecutorBecome(t *testing.T) {
+	var out bytes.Buffer
+	client := &becomeClient{}
+	acc := config.Account{
+		ID: "a", Protocol: "sftp",
+		Auth:   config.Auth{Username: "deploy"},
+		Become: config.BecomeConfig{User: "root"},
+	}
+	step := config.TaskStep{AccountID: "a", Run: "id -u", Become: &config.BecomeConfig{User: "root"}}
+
+	if err := (commandExecutor{}).Execute(context.Background(), acc, step, client, &out); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if client.becomeUser != "root" {
+		t.Fatalf("become user = %q, want root", client.becomeUser)
+	}
+	if client.becomeSecret != "" {
+		t.Fatalf("runner must leave the secret to the transport, got %q", client.becomeSecret)
+	}
+	if got := out.String(); got != "id -u" {
+		t.Fatalf("output = %q", got)
+	}
+}
+
+func TestCommandExecutorBecomeRequiresCapableTransport(t *testing.T) {
+	// FTP has no exec channel; an SFTP client without BecomeExecer must fail
+	// clearly rather than silently dropping the privilege change.
+	var out bytes.Buffer
+	acc := config.Account{ID: "a", Protocol: "sftp", Auth: config.Auth{Username: "deploy"}}
+	step := config.TaskStep{AccountID: "a", Run: "id -u", Become: &config.BecomeConfig{User: "root"}}
+
+	err := (commandExecutor{}).Execute(context.Background(), acc, step, &fakeClient{}, &out)
+	if err == nil {
+		t.Fatal("expected an error for a transport without become support")
+	}
+	if !strings.Contains(err.Error(), "cannot run commands as") {
+		t.Fatalf("error should name the missing capability, got %v", err)
+	}
+}
+
+func TestCommandExecutorPlainWhenBecomeInactive(t *testing.T) {
+	var out bytes.Buffer
+	client := &becomeClient{fakeClient: fakeClient{output: "ok"}}
+	acc := config.Account{ID: "a", Protocol: "sftp", Auth: config.Auth{Username: "deploy"}}
+	step := config.TaskStep{AccountID: "a", Run: "id -u"}
+
+	if err := (commandExecutor{}).Execute(context.Background(), acc, step, client, &out); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if len(client.commands) != 1 || client.commands[0] != "id -u" {
+		t.Fatalf("expected a plain Exec, got %v", client.commands)
+	}
+	if client.becomeUser != "" {
+		t.Fatalf("become must not run when the step does not opt in")
+	}
+}
+
+func TestRunRecordsBecomeInStepResult(t *testing.T) {
+	// The step result is what the run log and the web job payload carry, so
+	// it must show the escalation and must never carry the password.
+	task := config.Task{ID: "t", Steps: []config.TaskStep{{
+		AccountID: "a", Run: "id -u", Become: &config.BecomeConfig{User: "root"},
+	}}}
+	r := &Runner{
+		Lookup: func(id string) (config.Account, error) {
+			return config.Account{
+				ID: "a", Protocol: "sftp", Auth: config.Auth{Username: "deploy"},
+				Become: config.BecomeConfig{User: "root"},
+			}, nil
+		},
+		Connect: func(config.Account) (domain.RemoteClient, error) { return &becomeClient{}, nil },
+	}
+	var out bytes.Buffer
+	results, err := r.Run(context.Background(), task, &out)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(results) != 1 {
+		t.Fatalf("expected one result, got %d", len(results))
+	}
+	if got, want := results[0].Command, "su -l root -c 'id -u'"; got != want {
+		t.Fatalf("StepResult.Command = %q, want %q", got, want)
+	}
+}

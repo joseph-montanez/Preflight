@@ -1,6 +1,7 @@
 package syncer
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -42,7 +43,14 @@ func (p *Planner) progress(stage string, done, total int) {
 	}
 }
 
-func (p *Planner) Build() ([]*domain.SyncFileItem, error) {
+// Build plans the sync: it scans the selected scopes on both sides and
+// compares every file pair. A canceled ctx aborts the build with
+// ctx.Err(); callers close the planner clients on cancel so a blocked
+// transport cannot hang the compare phase.
+func (p *Planner) Build(ctx context.Context) ([]*domain.SyncFileItem, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := p.Project.ValidatePathMappings(); err != nil {
 		return nil, err
 	}
@@ -61,14 +69,17 @@ func (p *Planner) Build() ([]*domain.SyncFileItem, error) {
 	batches := make([]scopeBatch, 0, len(batchesToScan))
 	var localScanned, remoteScanned int
 	for _, batch := range batchesToScan {
-		localFiles, err := local.ScanProgress(p.Project.LocalRoot, batch.localScope, p.Ignore, func() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		localFiles, err := local.ScanProgress(ctx, p.Project.LocalRoot, batch.localScope, p.Ignore, func() {
 			localScanned++
 			p.progress("scanning local files", localScanned, 0)
 		})
 		if err != nil {
 			return nil, err
 		}
-		remoteFiles, err := ScanRemoteMapped(p.Client, batch.remoteRoot, batch.remoteScope, batch.displayScope, p.Ignore, func() {
+		remoteFiles, err := ScanRemoteMapped(ctx, p.Client, batch.remoteRoot, batch.remoteScope, batch.displayScope, p.Ignore, func() {
 			remoteScanned++
 			p.progress("scanning remote files", remoteScanned, 0)
 		})
@@ -145,6 +156,13 @@ func (p *Planner) Build() ([]*domain.SyncFileItem, error) {
 		go func(client domain.RemoteClient) {
 			defer wg.Done()
 			for j := range jobCh {
+				if err := ctx.Err(); err != nil {
+					select {
+					case errCh <- err:
+					default:
+					}
+					continue
+				}
 				item := &domain.SyncFileItem{RelativePath: j.name, Scope: j.scope, LocalPath: j.localPath, RemotePath: j.remotePath, LocalStat: j.local, RemoteStat: j.remote}
 				var err error
 				item.Action, item.DiffDetails, err = p.compare(client, j.localPath, j.remotePath, j.local, j.remote)
@@ -163,10 +181,19 @@ func (p *Planner) Build() ([]*domain.SyncFileItem, error) {
 		}(client)
 	}
 	for _, j := range jobs {
-		jobCh <- j
+		select {
+		case <-ctx.Done():
+			close(jobCh)
+			wg.Wait()
+			return nil, ctx.Err()
+		case jobCh <- j:
+		}
 	}
 	close(jobCh)
 	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	select {
 	case err := <-errCh:
 		return nil, err

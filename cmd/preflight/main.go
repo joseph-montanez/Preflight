@@ -1,16 +1,14 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"flag"
 	"fmt"
-	"io"
 	"os"
-	"path"
-	"path/filepath"
 	"strings"
-	"sync"
 
+	"preflight/internal/appservice"
 	"preflight/internal/browser"
 	"preflight/internal/config"
 	diffengine "preflight/internal/diff"
@@ -21,9 +19,9 @@ import (
 	"preflight/internal/manage"
 	"preflight/internal/picker"
 	"preflight/internal/remote"
+	"preflight/internal/remote/sftpclient"
 	"preflight/internal/remotebrowser"
 	"preflight/internal/syncer"
-	"preflight/internal/taskrun"
 	"preflight/internal/tui"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -91,6 +89,11 @@ func main() {
 	runFlag := flag.String("run", "", "run a saved task by id")
 	gitFlag := flag.Bool("git", false, "sync files changed in git status")
 	askpassFlag := flag.Bool("askpass", false, "internal: print the stored secret for ssh (used via SSH_ASKPASS)")
+	webFlag := flag.Bool("web", false, "serve the web UI and exit (no job runs)")
+	addrFlag := flag.String("addr", "", "web listen address host:port (default from config web.addr)")
+	tlsCertFlag := flag.String("tls-cert", "", "web TLS certificate file (with -tls-key, overrides config)")
+	tlsKeyFlag := flag.String("tls-key", "", "web TLS key file (with -tls-cert, overrides config)")
+	webTokenFlag := flag.String("web-token", "", "web startup token (overrides env PREFLIGHT_WEB_TOKEN and secrets.yaml)")
 	flag.Parse()
 
 	// -askpass, or an ssh askpass invocation: ssh spawns this binary with
@@ -98,6 +101,17 @@ func main() {
 	// secret env var is only set by configureAskPass).
 	if *askpassFlag || (os.Getenv("PREFLIGHT_ASKPASS_SECRET") != "" && len(flag.Args()) > 0) {
 		askpassMode()
+		return
+	}
+
+	if *webFlag {
+		o := webOptions{addr: *addrFlag, tlsCert: *tlsCertFlag, tlsKey: *tlsKeyFlag, token: *webTokenFlag, serveWeb: true}
+		if err := webExclusiveErr(o, *manageMode, *remoteFlag, *uploadFlag, *shellFlag, *gitFlag, *runFlag, *projectID, *scope); err != nil {
+			fmt.Fprintln(os.Stderr, "preflight:", err)
+			flag.Usage()
+			os.Exit(2)
+		}
+		runWeb(*configPath, o)
 		return
 	}
 
@@ -127,6 +141,7 @@ func main() {
 	cfg, err := config.LoadOrEmpty(*configPath)
 	fatalIf(err)
 	fatalIf(cfg.ValidateTasks())
+	fatalIf(cfg.Web.Validate())
 	secrets, err := config.LoadSecrets(config.SecretsPath(*configPath))
 	fatalIf(err)
 
@@ -134,7 +149,12 @@ func main() {
 	if *runFlag != "" {
 		task, err := cfg.Task(*runFlag)
 		fatalIf(err)
-		fatalIf(runTaskFlow(cfg, secrets, *task, os.Stderr))
+		// The task run holds the advisory config lock for its duration.
+		jobLock, err := config.Lock(*configPath)
+		fatalIf(err)
+		flowErr := appservice.RunTaskFlow(context.Background(), cfg, secrets, *task, os.Stderr, promptSecret, promptHostKeyTrust)
+		_ = jobLock.Unlock()
+		fatalIf(flowErr)
 		return
 	}
 
@@ -183,6 +203,7 @@ func main() {
 				cfg, err = config.LoadOrEmpty(*configPath)
 				fatalIf(err)
 				fatalIf(cfg.ValidateTasks())
+				fatalIf(cfg.Web.Validate())
 				secrets, err = config.LoadSecrets(config.SecretsPath(*configPath))
 				fatalIf(err)
 				continue
@@ -194,7 +215,12 @@ func main() {
 			case picker.ActionRun:
 				task, err := cfg.Task(tid)
 				fatalIf(err)
-				fatalIf(runTaskFlow(cfg, secrets, *task, os.Stderr))
+				// The task run holds the advisory config lock for its duration.
+				jobLock, err := config.Lock(*configPath)
+				fatalIf(err)
+				flowErr := appservice.RunTaskFlow(context.Background(), cfg, secrets, *task, os.Stderr, promptSecret, promptHostKeyTrust)
+				_ = jobLock.Unlock()
+				fatalIf(flowErr)
 				continue
 			default:
 				*projectID = pid
@@ -271,10 +297,10 @@ func main() {
 
 		account, err := cfg.Account(project.AccountID)
 		fatalIf(err)
-		prompt := cachedPrompt(promptFor(account.ID, secrets))
+		prompt := appservice.CachedPrompt(appservice.PromptFor(*account, secrets, promptSecret))
 
 		if remoteBrowse {
-			switch runRemoteBrowse(*project, *account, prompt, *workers, cfg.Editor) {
+			switch runRemoteBrowse(*configPath, *project, *account, prompt, *workers, cfg.Editor) {
 			case remoteExit:
 				return
 			case remoteBackToBrowser:
@@ -288,7 +314,7 @@ func main() {
 		}
 
 		if localUpload {
-			switch runLocalUpload(*project, *account, prompt, *workers, cfg.Editor) {
+			switch runLocalUpload(*configPath, *project, *account, prompt, *workers, cfg.Editor) {
 			case remoteExit:
 				return
 			case remoteBackToBrowser:
@@ -322,6 +348,12 @@ func main() {
 			continue
 		}
 
+		// The sync scan + review job holds the advisory config lock so a
+		// concurrent preflight cannot interleave config rewrites or runs.
+		// Save paths lock too (reentrant here) when [I]gnore persists.
+		jobLock, err := config.Lock(*configPath)
+		fatalIf(err)
+
 		// Open one connection per compare worker so the compare phase can
 		// diff files in parallel across independent transports.
 		conns := *compareConns
@@ -330,7 +362,7 @@ func main() {
 		}
 		clients := make([]domain.RemoteClient, 0, conns)
 		for i := 0; i < conns; i++ {
-			c, err := remote.NewClient(*account, prompt)
+			c, err := newTrustedClient(*account, prompt)
 			fatalIf(err)
 			if err := c.Connect(); err != nil {
 				fatalIf(err)
@@ -367,22 +399,14 @@ func main() {
 		// path to the project exclusions, persist config.yaml, and teach the
 		// running ignore engine so rescanning skips it too.
 		ignore := func(projectPath string) error {
-			pattern := strings.ReplaceAll(projectPath, "\\", "/")
-			for _, ex := range project.Exclusions {
-				if ex == pattern {
-					return nil
-				}
-			}
-			project.Exclusions = append(project.Exclusions, pattern)
-			if err := cfg.Save(*configPath); err != nil {
-				return err
-			}
-			ignores.Add(pattern)
-			return nil
+			return appservice.ApplyIgnore(cfg, *configPath, project, ignores, projectPath)
 		}
 		build := func(onProgress func(stage string, done, total int)) ([]*domain.SyncFileItem, error) {
 			planner.OnProgress = onProgress
-			return planner.Build()
+			// The review TUI builds synchronously without its own
+			// context; cancellation arrives through executor ctx and the
+			// deferred client closes.
+			return planner.Build(context.Background())
 		}
 		model := tui.New(project.Name, project.RemoteSummary(), strings.ToUpper(account.Protocol)+" "+account.ID, domain.DiffMode(project.DefaultDiffMode), build, execute, sink, ignore).WithDiffLoader(planner.LoadTextDiff)
 		final, err := runProgram(model, tea.WithAltScreen(), tea.WithMouseCellMotion())
@@ -390,6 +414,7 @@ func main() {
 		for _, c := range clients {
 			_ = c.Close()
 		}
+		_ = jobLock.Unlock()
 
 		f := final.(tui.Model)
 		if f.ReBrowse() {
@@ -410,7 +435,12 @@ func main() {
 // path, unmapped paths ask for a destination directory. The [E] key on
 // a remote file hands control to the configured editor (see
 // openRemoteEdit) and re-opens the browser with the marks restored.
-func runRemoteBrowse(project config.Project, account config.Account, prompt remote.SecretPrompt, workers int, editorCmd string) remoteFlow {
+func runRemoteBrowse(configPath string, project config.Project, account config.Account, prompt remote.SecretPrompt, workers int, editorCmd string) remoteFlow {
+	// The download job holds the advisory config lock for its duration.
+	jobLock, err := config.Lock(configPath)
+	fatalIf(err)
+	defer func() { _ = jobLock.Unlock() }()
+
 	// One connection per transfer worker so parallel downloads never share
 	// a transport between goroutines; the browser uses the first one.
 	nconns := workers
@@ -419,7 +449,7 @@ func runRemoteBrowse(project config.Project, account config.Account, prompt remo
 	}
 	pool := make([]domain.RemoteClient, 0, nconns)
 	for i := 0; i < nconns; i++ {
-		c, err := remote.NewClient(account, prompt)
+		c, err := newTrustedClient(account, prompt)
 		fatalIf(err)
 		if err := c.Connect(); err != nil {
 			for _, open := range pool {
@@ -449,7 +479,7 @@ func runRemoteBrowse(project config.Project, account config.Account, prompt remo
 		if editPath := b.EditRequest(); editPath != "" {
 			marks = b.MarkedPaths()
 			newWatchClient := func() (domain.RemoteClient, error) {
-				c, err := remote.NewClient(account, prompt)
+				c, err := newTrustedClient(account, prompt)
 				if err != nil {
 					return nil, err
 				}
@@ -506,7 +536,7 @@ func runRemoteBrowse(project config.Project, account config.Account, prompt remo
 			OnProgress: sink.RecordProgress,
 		}
 		build := func(onProgress func(stage string, done, total int)) ([]*domain.SyncFileItem, error) {
-			return buildDownloadItems(client, roots, destBase, onProgress)
+			return appservice.BuildDownloadItems(context.Background(), client, roots, destBase, onProgress)
 		}
 		execute := func(ctx context.Context, items []*domain.SyncFileItem) error {
 			return executor.Execute(ctx, items)
@@ -525,60 +555,6 @@ func runRemoteBrowse(project config.Project, account config.Account, prompt remo
 	}
 }
 
-// buildDownloadItems converts the selected download roots into download
-// items. A marked folder is walked recursively (ignore-free) with every
-// file keeping its relative path below the root; a marked file becomes a
-// single item. Progress reports the walk stage.
-func buildDownloadItems(client domain.RemoteClient, roots []remotebrowser.DownloadRoot, destBase string, onProgress func(stage string, done, total int)) ([]*domain.SyncFileItem, error) {
-	var items []*domain.SyncFileItem
-	done := 0
-	progress := func() {
-		done++
-		if onProgress != nil {
-			onProgress("walking remote files", done, len(roots))
-		}
-	}
-	for _, root := range roots {
-		localBase := root.LocalPath
-		if localBase == "" {
-			// Unmapped: preserve the absolute remote path under the picked
-			// destination base (minus the leading slash).
-			localBase = filepath.Join(destBase, filepath.FromSlash(strings.TrimPrefix(root.RemotePath, "/")))
-		}
-		meta, err := client.Stat(root.RemotePath)
-		if err != nil {
-			return nil, fmt.Errorf("stat %s: %w", root.RemotePath, err)
-		}
-		if meta.Mode.IsDir() {
-			if err := syncer.WalkRemote(client, root.RemotePath, func(remotePath string, fileMeta *domain.FileMeta) {
-				rel := strings.TrimPrefix(remotePath, root.RemotePath)
-				localPath := filepath.Join(localBase, filepath.FromSlash(strings.TrimPrefix(rel, "/")))
-				items = append(items, &domain.SyncFileItem{
-					RelativePath: remotePath,
-					RemotePath:   remotePath,
-					LocalPath:    localPath,
-					RemoteStat:   fileMeta,
-					Action:       domain.ActionDownload,
-					DiffDetails:  &domain.DiffResult{Summary: "→ " + localPath},
-				})
-			}); err != nil {
-				return nil, err
-			}
-		} else {
-			items = append(items, &domain.SyncFileItem{
-				RelativePath: root.RemotePath,
-				RemotePath:   root.RemotePath,
-				LocalPath:    localBase,
-				RemoteStat:   meta,
-				Action:       domain.ActionDownload,
-				DiffDetails:  &domain.DiffResult{Summary: "→ " + localBase},
-			})
-		}
-		progress()
-	}
-	return items, nil
-}
-
 // runLocalUpload runs the local source browser and the upload flow on a
 // single connection. The user picks local files and folders to upload
 // even when a sync would ignore them; mapped paths go to their resolved
@@ -588,7 +564,12 @@ func buildDownloadItems(client domain.RemoteClient, roots []remotebrowser.Downlo
 // The [Alt+E] key opens the configured editor on the entry under the
 // cursor (local file — no transfer) and re-opens the browser with the
 // marks restored.
-func runLocalUpload(project config.Project, account config.Account, prompt remote.SecretPrompt, workers int, editorCmd string) remoteFlow {
+func runLocalUpload(configPath string, project config.Project, account config.Account, prompt remote.SecretPrompt, workers int, editorCmd string) remoteFlow {
+	// The upload job holds the advisory config lock for its duration.
+	jobLock, err := config.Lock(configPath)
+	fatalIf(err)
+	defer func() { _ = jobLock.Unlock() }()
+
 	// One connection per transfer worker so parallel uploads never share
 	// a transport between goroutines; browsing uses the first one.
 	nconns := workers
@@ -597,7 +578,7 @@ func runLocalUpload(project config.Project, account config.Account, prompt remot
 	}
 	pool := make([]domain.RemoteClient, 0, nconns)
 	for i := 0; i < nconns; i++ {
-		c, err := remote.NewClient(account, prompt)
+		c, err := newTrustedClient(account, prompt)
 		fatalIf(err)
 		if err := c.Connect(); err != nil {
 			for _, open := range pool {
@@ -672,7 +653,7 @@ func runLocalUpload(project config.Project, account config.Account, prompt remot
 			OnProgress: sink.RecordProgress,
 		}
 		build := func(onProgress func(stage string, done, total int)) ([]*domain.SyncFileItem, error) {
-			return buildUploadItems(project.LocalRoot, mappings, roots, destBase, filterOn, ignores, onProgress)
+			return appservice.BuildUploadItems(context.Background(), project.LocalRoot, mappings, roots, destBase, filterOn, ignores, onProgress)
 		}
 		execute := func(ctx context.Context, items []*domain.SyncFileItem) error {
 			return executor.Execute(ctx, items)
@@ -701,90 +682,6 @@ func pickRemoteDestination(client domain.RemoteClient) (string, bool, error) {
 	}
 	dir, ok := final.(remotebrowser.Model).PickedDir()
 	return dir, ok, nil
-}
-
-// buildUploadItems converts the selected upload roots into upload items.
-// A marked folder is walked recursively (gitignore-free, exclusions
-// applied only when filterOn) with every file keeping its relative path
-// below the root; a marked file becomes a single item. A picked root
-// that itself matches an exclusion pattern is skipped outright (the
-// root-match rule), regardless of the toggle. Progress reports the walk
-// stage.
-func buildUploadItems(localRoot string, mappings []config.PathMapping, roots []localbrowser.UploadRoot, destBase string, filterOn bool, ignores *ignoreengine.Engine, onProgress func(stage string, done, total int)) ([]*domain.SyncFileItem, error) {
-	var items []*domain.SyncFileItem
-	done := 0
-	progress := func() {
-		done++
-		if onProgress != nil {
-			onProgress("walking local files", done, len(roots))
-		}
-	}
-	for _, root := range roots {
-		projectRel, err := filepath.Rel(localRoot, root.LocalPath)
-		if err != nil {
-			return nil, fmt.Errorf("rel %s: %w", root.LocalPath, err)
-		}
-		projectRel = filepath.ToSlash(projectRel)
-		if ignores != nil && ignores.RootIgnored(projectRel, true) {
-			if onProgress != nil {
-				onProgress("skipped "+root.LocalPath+" (matches an exclusion)", done+1, len(roots))
-			}
-			progress()
-			continue
-		}
-		info, err := os.Stat(root.LocalPath)
-		if err != nil {
-			return nil, fmt.Errorf("stat %s: %w", root.LocalPath, err)
-		}
-		remoteBase := root.RemotePath
-		if remoteBase == "" {
-			// Unmapped: preserve the project-relative path under the
-			// picked destination base.
-			remoteBase = path.Join(destBase, projectRel)
-		}
-		if info.IsDir() {
-			ignored := func(abs, walkRel string, isDir bool) bool {
-				if !filterOn || ignores == nil {
-					return false
-				}
-				rel, err := filepath.Rel(localRoot, abs)
-				if err != nil {
-					return false
-				}
-				return ignores.Ignored(filepath.ToSlash(rel), walkRel, isDir)
-			}
-			if err := syncer.WalkLocal(root.LocalPath, ignored, func(localPath string, meta *domain.FileMeta) {
-				walkRel, _ := filepath.Rel(root.LocalPath, localPath)
-				remote := path.Join(remoteBase, filepath.ToSlash(walkRel))
-				items = append(items, &domain.SyncFileItem{
-					RelativePath: localPath,
-					LocalPath:    localPath,
-					RemotePath:   remote,
-					LocalStat:    meta,
-					Action:       domain.ActionUpload,
-					DiffDetails:  &domain.DiffResult{Summary: "→ " + remote},
-				})
-			}); err != nil {
-				return nil, err
-			}
-		} else {
-			remote := remoteBase
-			if root.RemotePath == "" {
-				// Unmapped single file: lands directly under the base.
-				remote = path.Join(destBase, filepath.Base(root.LocalPath))
-			}
-			items = append(items, &domain.SyncFileItem{
-				RelativePath: root.LocalPath,
-				LocalPath:    root.LocalPath,
-				RemotePath:   remote,
-				LocalStat:    &domain.FileMeta{Size: info.Size(), ModTime: info.ModTime(), Mode: info.Mode(), Exists: true},
-				Action:       domain.ActionUpload,
-				DiffDetails:  &domain.DiffResult{Summary: "→ " + remote},
-			})
-		}
-		progress()
-	}
-	return items, nil
 }
 
 // browseProject runs the local folder browser TUI and returns the chosen
@@ -903,32 +800,6 @@ func unpackLauncherPick(picked picker.Model) (picker.Action, string, string, str
 	}
 }
 
-// runTaskFlow executes a saved task, streaming step headers and command
-// output to out. Connections open lazily per account through the same
-// secret prompt as sync flows.
-func runTaskFlow(cfg *config.Config, secrets *config.Secrets, task config.Task, out io.Writer) error {
-	lookup := func(id string) (config.Account, error) {
-		account, err := cfg.Account(id)
-		if err != nil {
-			return config.Account{}, err
-		}
-		return *account, nil
-	}
-	connect := func(account config.Account) (domain.RemoteClient, error) {
-		fmt.Fprintf(out, "Connecting to %s...\n", account.Name)
-		client, err := remote.NewClient(account, cachedPrompt(promptFor(account.ID, secrets)))
-		if err != nil {
-			return nil, err
-		}
-		if err := client.Connect(); err != nil {
-			return nil, err
-		}
-		return client, nil
-	}
-	_, err := taskrun.Run(task, lookup, connect, out)
-	return err
-}
-
 // runManageLoop runs the interactive config manager until it quits. A T on
 // an SFTP account shells out and returns to the manager when the shell
 // exits. The manager writes on save, so callers re-read the config after
@@ -952,47 +823,46 @@ func runManageLoop(cfg *config.Config, configPath string) {
 	}
 }
 
-// cachedPrompt wraps a SecretPrompt so each label is resolved once and
-// reused — otherwise every parallel connection would prompt again.
-func cachedPrompt(next remote.SecretPrompt) remote.SecretPrompt {
-	var mu sync.Mutex
-	cache := map[string]string{}
-	return func(label string) (string, error) {
-		mu.Lock()
-		if v, ok := cache[label]; ok {
-			mu.Unlock()
-			return v, nil
-		}
-		mu.Unlock()
-		v, err := next(label)
-		if err != nil {
-			return "", err
-		}
-		if v != "" {
-			mu.Lock()
-			cache[label] = v
-			mu.Unlock()
-		}
-		return v, nil
+// newTrustedClient dials through the standard factory and wires the
+// terminal host-key trust prompt into SFTP clients; other transports
+// pass through unchanged.
+func newTrustedClient(account config.Account, prompt remote.SecretPrompt) (domain.RemoteClient, error) {
+	client, err := remote.NewClient(account, prompt)
+	if err != nil {
+		return nil, err
 	}
+	if sc, ok := client.(*sftpclient.Client); ok {
+		sc.HostKeyPrompt = promptHostKeyTrust
+	}
+	return client, nil
 }
 
-// promptFor returns a SecretPrompt that first tries the secrets file
-// (per-account password/passphrase), then falls back to an interactive
-// terminal prompt.
-func promptFor(accountID string, secrets *config.Secrets) remote.SecretPrompt {
-	return func(label string) (string, error) {
-		if secrets != nil {
-			if stored, ok := secrets.Accounts[accountID]; ok {
-				if strings.Contains(label, "passphrase") && stored.Passphrase != "" {
-					return stored.Passphrase, nil
-				}
-				if stored.Password != "" {
-					return stored.Password, nil
-				}
-			}
-		}
-		return promptSecret(label)
+// promptHostKeyTrust asks the terminal whether an unknown or changed host
+// key is accepted: trust once for the session, persist to known_hosts, or
+// reject. Any other answer — including an unreadable response — rejects,
+// keeping verification fail-closed. The shell flow (openShell) is exempt:
+// it execs the system ssh client, which enforces its own known_hosts.
+func promptHostKeyTrust(keyErr sftpclient.UnknownOrChangedKeyError) (trustOnce, persist bool) {
+	verb := "is unknown"
+	if keyErr.Result == "changed" {
+		verb = "HAS CHANGED (possible man-in-the-middle)"
+	}
+	fmt.Fprintf(os.Stderr, "Host key for %s %s.\nSHA256 fingerprint: %s\nTrust this key? [(t)rust once / (p)ersist to known_hosts / (r)eject]: ",
+		keyErr.Host, verb, keyErr.Fingerprint)
+	reader := bufio.NewReader(os.Stdin)
+	answer, err := reader.ReadString('\n')
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "rejecting host key (no answer)")
+		return false, false
+	}
+	switch strings.ToLower(strings.TrimSpace(answer)) {
+	case "t", "trust", "once", "y", "yes":
+		return true, false
+	case "p", "persist", "always":
+		return false, true
+	default:
+		fmt.Fprintln(os.Stderr, "rejecting host key")
+		return false, false
 	}
 }
 

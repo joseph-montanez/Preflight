@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>preflight login</title>
+<link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+<main class="login">
+  <h1>preflight</h1>
+  <p>Enter the startup token printed on the server console.</p>
+  <form id="login-form">
+    <input id="token" type="password" name="token" autocomplete="off" placeholder="startup token" required>
+    <button type="submit">log in</button>
+  </form>
+  <p id="login-error" class="error" role="alert" hidden></p>
+</main>
+<script>
+(function () {
+  var params = new URLSearchParams(location.search);
+  var preset = params.get("token");
+  // The ?token= form is exchanged by the server on GET; if we land
+  // here with one, hand it to the same endpoint via POST instead so
+  // the token never lingers in history longer than needed.
+  function postToken(token, cb) {
+    fetch("/api/login", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({token: token})
+    }).then(function (res) {
+      return res.json().then(function (body) { return {ok: res.ok, body: body}; });
+    }).then(function (r) {
+      if (!r.ok) { cb(new Error((r.body && r.body.error) || "login failed")); return; }
+      try { sessionStorage.setItem("pf_csrf", r.body.csrf_token || ""); } catch (e) {}
+      cb(null);
+    }).catch(cb);
+  }
+  var form = document.getElementById("login-form");
+  var err = document.getElementById("login-error");
+  function fail(e) { err.textContent = (e && e.message) || "login failed"; err.hidden = false; }
+  form.addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    err.hidden = true;
+    var token = document.getElementById("token").value;
+    postToken(token, function (e) { if (e) { fail(e); return; } location.replace("/"); });
+  });
+  if (preset) {
+    postToken(preset, function (e) { if (e) { fail(e); return; } location.replace("/"); });
+  }
+})();
+</script>
+</body>
+</html>

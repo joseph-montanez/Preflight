@@ -1,9 +1,11 @@
 package domain
 
 import (
+	"context"
 	"errors"
 	"io"
 	"io/fs"
+	"regexp"
 	"time"
 )
 
@@ -97,9 +99,37 @@ type RemoteClient interface {
 // Execer runs a shell command on the remote host, streaming stdout and
 // stderr as it runs. It is implemented by transports with a shell (SFTP);
 // FTP has no exec channel, so task steps type-assert it and report a clear
-// error for accounts that cannot run commands.
+// error for accounts that cannot run commands. Implementations abort an
+// in-flight command when ctx is canceled (SFTP closes the session).
 type Execer interface {
-	Exec(command string, stdout, stderr io.Writer) error
+	Exec(ctx context.Context, command string, stdout, stderr io.Writer) error
+}
+
+// BecomeSpec is a resolved "run this command as another user" request. It
+// is transport-independent: config resolves user/prompt/timeout once so the
+// runner and the transport never disagree about defaults.
+type BecomeSpec struct {
+	// User is the target account name (e.g. "root").
+	User string
+	// Mode is the escalation mechanism, currently always "su". A future
+	// "sudo" mode fits this struct unchanged.
+	Mode string
+	// Prompt is the regex that marks the password prompt in the stream.
+	Prompt *regexp.Regexp
+	// Timeout bounds how long to wait for that prompt.
+	Timeout time.Duration
+}
+
+// BecomeExecer runs a command as another user. errout is written only by
+// implementations that keep stdout and stderr separate; a pty-based su
+// implementation merges both into out, because allocating a pseudo-terminal
+// necessarily merges the streams. Callers may pass the same writer for both.
+//
+// secret is a parameter rather than a BecomeSpec field on purpose: a spec is
+// carried through StepResult and job payloads, and the password must not
+// travel with it.
+type BecomeExecer interface {
+	ExecBecome(ctx context.Context, spec BecomeSpec, secret, command string, out, errout io.Writer) error
 }
 
 type RenameCapable interface {

@@ -226,6 +226,10 @@ func (m *Model) openAccountForm(idx int) {
 		}
 
 		if idx >= 0 && idx < len(m.cfg.Accounts) {
+			// The form does not edit become, so carry the stored block over:
+			// dropping it would silently remove the account's privilege
+			// escalation on any unrelated edit.
+			a.Become = m.cfg.Accounts[idx].Become
 			m.cfg.Accounts[idx] = a
 		} else {
 			m.cfg.Accounts = append(m.cfg.Accounts, a)
@@ -254,11 +258,8 @@ func (m *Model) openAccountForm(idx int) {
 			if typed != "" {
 				return typed, nil
 			}
-			if strings.Contains(label, "passphrase") && stored.Passphrase != "" {
-				return stored.Passphrase, nil
-			}
-			if stored.Password != "" {
-				return stored.Password, nil
+			if value, ok := stored.Lookup(label); ok {
+				return value, nil
 			}
 			return "", fmt.Errorf("no secret available — type the %s field or set password_env", fieldLabel)
 		}

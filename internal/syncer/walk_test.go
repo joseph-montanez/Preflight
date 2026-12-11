@@ -1,6 +1,7 @@
 package syncer
 
 import (
+	"context"
 	"errors"
 	"io"
 	"io/fs"
@@ -93,7 +94,7 @@ var _ domain.RemoteClient = (*treeClient)(nil)
 func TestWalkRemoteCollectsAllFiles(t *testing.T) {
 	client := newTreeClient()
 	var got []string
-	err := WalkRemote(client, "/srv/app", func(p string, _ *domain.FileMeta) {
+	err := WalkRemote(context.Background(), client, "/srv/app", func(p string, _ *domain.FileMeta) {
 		got = append(got, p)
 	})
 	if err != nil {
@@ -118,7 +119,7 @@ func TestWalkRemoteSkipsSymlinks(t *testing.T) {
 	client := newTreeClient()
 	client.dirs["/srv/app"] = append(client.dirs["/srv/app"], "link@")
 	var got []string
-	err := WalkRemote(client, "/srv/app", func(p string, _ *domain.FileMeta) {
+	err := WalkRemote(context.Background(), client, "/srv/app", func(p string, _ *domain.FileMeta) {
 		got = append(got, p)
 	})
 	if err != nil {
@@ -136,7 +137,7 @@ func TestWalkRemoteSkipsSymlinks(t *testing.T) {
 
 func TestWalkRemoteErrors(t *testing.T) {
 	client := newTreeClient()
-	err := WalkRemote(client, "/missing", func(string, *domain.FileMeta) {})
+	err := WalkRemote(context.Background(), client, "/missing", func(string, *domain.FileMeta) {})
 	if err == nil || !strings.Contains(err.Error(), "walk remote") {
 		t.Fatalf("expected a walk error, got %v", err)
 	}
@@ -145,7 +146,7 @@ func TestWalkRemoteErrors(t *testing.T) {
 func TestWalkRemoteRootItself(t *testing.T) {
 	client := newTreeClient()
 	var got []string
-	if err := WalkRemote(client, "/", func(p string, _ *domain.FileMeta) { got = append(got, p) }); err != nil {
+	if err := WalkRemote(context.Background(), client, "/", func(p string, _ *domain.FileMeta) { got = append(got, p) }); err != nil {
 		t.Fatalf("WalkRemote(/): %v", err)
 	}
 	// /srv/app/* plus /etc/nginx/conf.d/default.conf
@@ -167,7 +168,7 @@ func TestWalkLocalRecursive(t *testing.T) {
 		}
 	}
 	var got []string
-	if err := WalkLocal(root, nil, func(p string, _ *domain.FileMeta) { got = append(got, p) }); err != nil {
+	if err := WalkLocal(context.Background(), root, nil, func(p string, _ *domain.FileMeta) { got = append(got, p) }); err != nil {
 		t.Fatal(err)
 	}
 	if len(got) != 5 {
@@ -192,7 +193,7 @@ func TestWalkLocalSkipsSymlinks(t *testing.T) {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
 	var got []string
-	if err := WalkLocal(root, nil, func(p string, _ *domain.FileMeta) { got = append(got, p) }); err != nil {
+	if err := WalkLocal(context.Background(), root, nil, func(p string, _ *domain.FileMeta) { got = append(got, p) }); err != nil {
 		t.Fatal(err)
 	}
 	if len(got) != 1 {
@@ -220,7 +221,7 @@ func TestWalkLocalIgnoresCallback(t *testing.T) {
 		return !isDir && strings.HasSuffix(walkRel, ".tmp")
 	}
 	var got []string
-	if err := WalkLocal(root, ignored, func(p string, _ *domain.FileMeta) { got = append(got, p) }); err != nil {
+	if err := WalkLocal(context.Background(), root, ignored, func(p string, _ *domain.FileMeta) { got = append(got, p) }); err != nil {
 		t.Fatal(err)
 	}
 	if !sawPrune {
@@ -237,10 +238,31 @@ func TestWalkLocalEmptyDirsNeverEmitted(t *testing.T) {
 		t.Fatal(err)
 	}
 	var got []string
-	if err := WalkLocal(root, nil, func(p string, _ *domain.FileMeta) { got = append(got, p) }); err != nil {
+	if err := WalkLocal(context.Background(), root, nil, func(p string, _ *domain.FileMeta) { got = append(got, p) }); err != nil {
 		t.Fatal(err)
 	}
 	if len(got) != 0 {
 		t.Fatalf("WalkLocal = %v, want no files (empty dir only)", got)
+	}
+}
+
+func TestWalkRemoteCanceledContext(t *testing.T) {
+	client := newTreeClient()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := WalkRemote(ctx, client, "/srv/app", func(string, *domain.FileMeta) {}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("WalkRemote with canceled ctx = %v, want context.Canceled", err)
+	}
+}
+
+func TestWalkLocalCanceledContext(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := WalkLocal(ctx, root, nil, func(string, *domain.FileMeta) {}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("WalkLocal with canceled ctx = %v, want context.Canceled", err)
 	}
 }

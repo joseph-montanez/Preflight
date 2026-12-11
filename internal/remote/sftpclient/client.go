@@ -2,6 +2,7 @@ package sftpclient
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"preflight/internal/config"
@@ -24,12 +26,16 @@ import (
 type SecretPrompt func(label string) (string, error)
 
 type Client struct {
-	cfg       config.Account
-	prompt    SecretPrompt
-	sshClient *ssh.Client
-	sftp      *sftp.Client
-	agentConn net.Conn
-	keepalive *keepalive.Runner
+	cfg    config.Account
+	prompt SecretPrompt
+	// HostKeyPrompt approves unknown or changed host keys: trust-once,
+	// persist to known_hosts, or reject (nil/decline rejects). The TUI
+	// sets it to a terminal prompt; a future web tier sets its own.
+	HostKeyPrompt HostKeyPrompt
+	sshClient     *ssh.Client
+	sftp          *sftp.Client
+	agentConn     net.Conn
+	keepalive     *keepalive.Runner
 }
 
 func New(cfg config.Account, prompt SecretPrompt) *Client {
@@ -47,10 +53,14 @@ func (c *Client) Connect() error {
 	if err != nil {
 		return err
 	}
+	hostKeyCallback, err := c.hostKeyCallback()
+	if err != nil {
+		return err
+	}
 	sshConfig := &ssh.ClientConfig{
 		User:            c.cfg.Auth.Username,
 		Auth:            auth,
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		HostKeyCallback: hostKeyCallback,
 		Timeout:         15 * time.Second,
 	}
 	address := net.JoinHostPort(c.cfg.Host, fmt.Sprintf("%d", c.cfg.Port))
@@ -276,19 +286,153 @@ func shellQuote(value string) string {
 
 // Exec runs a shell command on the remote host, streaming stdout and stderr
 // as the command runs. A non-zero exit status returns the ssh exit error;
-// callers report it with the status code.
-func (c *Client) Exec(command string, stdout, stderr io.Writer) error {
+// callers report it with the status code. Canceling ctx aborts the
+// in-flight command by closing the session, so a canceled task run cannot
+// hang on a remote command.
+func (c *Client) Exec(ctx context.Context, command string, stdout, stderr io.Writer) error {
 	if c.sshClient == nil {
 		return errors.New("SFTP client is not connected")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	session, err := c.sshClient.NewSession()
 	if err != nil {
 		return err
 	}
 	defer session.Close()
-	session.Stdout = stdout
-	session.Stderr = stderr
+	// context.AfterFunc (no goroutine leak): fires only on cancel, and the
+	// deferred stop deregisters it once Run returns.
+	stop := context.AfterFunc(ctx, func() { _ = session.Close() })
+	defer stop()
+	session.Stdout, session.Stderr = sharedWriter(stdout, stderr)
 	return session.Run(command)
+}
+
+// ExecBecome runs command as spec.User through su's interactive password
+// prompt. The secret is written only after the prompt has been observed: su
+// reads it from /dev/tty and pam_unix flushes that queue just before the
+// read, so an early write is discarded and su hangs. A pty is required for
+// the same reason (there must be a terminal for su to read).
+//
+// Two pam_rootok cases bypass the prompt entirely and take a plain Exec path:
+// the login user already is the target, and the login user is root (uid 0
+// authorises su with no password at all). Driving the prompt there would hit
+// EOF and fail a command that would otherwise succeed.
+//
+// out receives both streams (a pty merges them); errout is unused.
+func (c *Client) ExecBecome(ctx context.Context, spec domain.BecomeSpec, secret, command string, out, errout io.Writer) error {
+	if c.sshClient == nil {
+		return errors.New("SFTP client is not connected")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	loginUser := c.cfg.Auth.Username
+	target := strings.TrimSpace(spec.User)
+	if target == "" {
+		return errors.New("become: target user is required")
+	}
+	payload := becomePayload(command)
+
+	// Already that user: nothing to escalate, so no su and no pty.
+	if strings.EqualFold(target, loginUser) {
+		return c.Exec(ctx, payload, out, errout)
+	}
+	// pam_rootok authorises root -> any user without a password.
+	if strings.EqualFold(loginUser, "root") {
+		return c.Exec(ctx, becomeCommand("su", target, command), out, errout)
+	}
+	if secret == "" {
+		// Resolve through the same prompt chain as SSH auth, using the
+		// become label so a resolver can never answer with the SSH
+		// password (see config.AccountSecret.Lookup).
+		if c.prompt != nil {
+			resolved, promptErr := c.prompt(config.BecomePromptLabel(target))
+			if promptErr != nil {
+				return promptErr
+			}
+			secret = resolved
+		}
+	}
+	if secret == "" {
+		return fmt.Errorf("become: no password available to su as %q", target)
+	}
+
+	session, err := c.sshClient.NewSession()
+	if err != nil {
+		return err
+	}
+	// kill is called by awaitPrompt on timeout and by the cancel hook. It
+	// must be idempotent: the timeout path and the deferred close must not
+	// race on the error.
+	var closeOnce sync.Once
+	kill := func() {
+		closeOnce.Do(func() {
+			// Closing the session alone does not unblock a pending read on
+			// StdoutPipe: the local channel close waits for the server to
+			// confirm, which happens only when the remote process exits.
+			// Signalling the process makes the read fail now instead of
+			// after an arbitrary-length command finishes. Errors are
+			// ignored: not every server supports signals, and Close below
+			// is the fallback.
+			_ = session.Signal(ssh.SIGKILL)
+			_ = session.Close()
+		})
+	}
+	defer kill()
+	stop := context.AfterFunc(ctx, kill)
+	defer stop()
+
+	// "dumb" keeps colour, pagers, and spinners out of the stream at the
+	// source, instead of stripping them afterwards. ECHO=0 keeps the secret
+	// out of the output; ONLCR=0 asks for bare LF line endings (servers do
+	// not all honour it, hence the CRLF normalisation).
+	if err := session.RequestPty("dumb", 80, 24, ssh.TerminalModes{
+		ssh.ECHO:  0,
+		ssh.ONLCR: 0,
+	}); err != nil {
+		return fmt.Errorf("become: allocate pty: %w", err)
+	}
+	stdout, err := session.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("become: attach stdout: %w", err)
+	}
+	stdin, err := session.StdinPipe()
+	if err != nil {
+		return fmt.Errorf("become: attach stdin: %w", err)
+	}
+	// Start (not Shell): the session then carries su's own exit status, so a
+	// failing step is reported as failing instead of reporting the status of
+	// an `exit` typed into a shell. su -l builds the target's login
+	// environment, and no outer login-user shell runs at all, so there is no
+	// MOTD, no profile noise, and no ~/.bash_history entry.
+	if err := session.Start(becomeCommand("su", target, command)); err != nil {
+		return fmt.Errorf("become: start su: %w", err)
+	}
+
+	capture, err := awaitPrompt(ctx, stdout, spec.Prompt, spec.Timeout, kill)
+	if err != nil {
+		return err
+	}
+	_ = capture // su's preamble is intentionally not forwarded to out
+	if _, err := fmt.Fprintf(stdin, "%s\n", secret); err != nil {
+		return fmt.Errorf("become: write password: %w", err)
+	}
+	// stdin stays open: closing it now races su's own read of the password.
+	// Commands that read stdin are detached by the payload's </dev/null.
+	copyErr := normalizeCopy(out, stdout, true)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		// The cancel hook already closed the session. Waiting would block
+		// until the remote command finishes on its own, which for a long
+		// step looks like a hang; report the cancel instead.
+		return ctxErr
+	}
+	waitErr := session.Wait()
+	if waitErr != nil {
+		return waitErr
+	}
+	return copyErr
 }
 
 func ExpandKeyPath(path string) string {

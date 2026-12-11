@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"preflight/internal/diff"
+	"preflight/internal/difflib"
 
 	"github.com/alecthomas/chroma/v2"
 	"github.com/alecthomas/chroma/v2/lexers"
@@ -56,52 +57,25 @@ var (
 )
 
 // parseUnifiedDiff converts a unified diff into aligned remote/local rows and
-// extracts discrete change sections that can be pulled individually.
+// extracts discrete change sections that can be pulled individually. Rows
+// are built here for rendering; sections come from difflib so the TUI and
+// a future web tier share one section parser.
 func parseUnifiedDiff(unified string) ([]splitDiffRow, []diff.ChangeSection) {
 	lines := strings.Split(strings.ReplaceAll(unified, "\r\n", "\n"), "\n")
 	rows := make([]splitDiffRow, 0, len(lines))
-	var sections []diff.ChangeSection
 	var removed, added []numberedDiffLine
 	oldNumber, newNumber := 0, 0
 	inHunk := false
-	sectionIdx := 0
 
-	flushChanges := func() {
+	flushRows := func() {
 		if len(removed) == 0 && len(added) == 0 {
 			return
 		}
-		sec := diff.ChangeSection{
-			Index:           sectionIdx,
-			LocalLineCount:  len(added),
-			RemoteLineCount: len(removed),
-		}
-		if len(added) > 0 {
-			sec.LocalStartLine = added[0].number
-			sec.LocalLines = make([]string, len(added))
-			for i, l := range added {
-				sec.LocalLines[i] = l.text
-			}
-		} else {
-			sec.LocalStartLine = newNumber
-		}
-		if len(removed) > 0 {
-			sec.RemoteStartLine = removed[0].number
-			sec.RemoteLines = make([]string, len(removed))
-			for i, l := range removed {
-				sec.RemoteLines[i] = l.text
-			}
-		} else {
-			sec.RemoteStartLine = oldNumber
-		}
-		sections = append(sections, sec)
-
 		count := max(len(removed), len(added))
 		for i := 0; i < count; i++ {
 			row := splitDiffRow{
-				oldKind:        diffCellEmpty,
-				newKind:        diffCellEmpty,
-				sectionIndex:   sectionIdx,
-				isSectionStart: i == 0,
+				oldKind: diffCellEmpty,
+				newKind: diffCellEmpty,
 			}
 			if i < len(removed) {
 				row.oldNumber = removed[i].number
@@ -115,14 +89,13 @@ func parseUnifiedDiff(unified string) ([]splitDiffRow, []diff.ChangeSection) {
 			}
 			rows = append(rows, row)
 		}
-		sectionIdx++
 		removed = removed[:0]
 		added = added[:0]
 	}
 
 	for _, line := range lines {
 		if matches := hunkHeaderPattern.FindStringSubmatch(line); matches != nil {
-			flushChanges()
+			flushRows()
 			oldNumber, _ = strconv.Atoi(matches[1])
 			newNumber, _ = strconv.Atoi(matches[2])
 			inHunk = true
@@ -139,7 +112,7 @@ func parseUnifiedDiff(unified string) ([]splitDiffRow, []diff.ChangeSection) {
 		}
 		switch line[0] {
 		case ' ':
-			flushChanges()
+			flushRows()
 			rows = append(rows, splitDiffRow{
 				oldNumber:    oldNumber,
 				newNumber:    newNumber,
@@ -159,8 +132,37 @@ func parseUnifiedDiff(unified string) ([]splitDiffRow, []diff.ChangeSection) {
 			newNumber++
 		}
 	}
-	flushChanges()
+	flushRows()
+	libSections := difflib.ParseSections(unified)
+	sections := make([]diff.ChangeSection, len(libSections))
+	for i, sec := range libSections {
+		sections[i] = sec.ToDiff()
+	}
+	assignRowSections(rows, len(sections))
 	return rows, sections
+}
+
+// assignRowSections numbers each maximal run of change rows to match the
+// section order from difflib (context and hunk rows keep -1). Runs and
+// sections are 1:1 in the same order because both derive from the same
+// change-run boundaries.
+func assignRowSections(rows []splitDiffRow, numSections int) {
+	idx := 0
+	for i := range rows {
+		if rows[i].hunk != "" || rows[i].oldKind == diffCellContext {
+			continue
+		}
+		if idx >= numSections {
+			break
+		}
+		if i == 0 || rows[i-1].hunk != "" || rows[i-1].oldKind == diffCellContext {
+			rows[i].isSectionStart = true
+		}
+		rows[i].sectionIndex = idx
+		if i+1 >= len(rows) || rows[i+1].hunk != "" || rows[i+1].oldKind == diffCellContext {
+			idx++
+		}
+	}
 }
 
 func wrapLine(source string, width int) []string {

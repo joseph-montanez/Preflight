@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>preflight web</title>
+<link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+<header class="topbar">
+  <span class="brand">preflight</span>
+  <nav>
+    <a href="#/" data-nav="#/">dashboard</a>
+    <a href="#/sync" data-nav="#/sync">sync</a>
+    <a href="#/download" data-nav="#/download">download</a>
+    <a href="#/upload" data-nav="#/upload">upload</a>
+    <a href="#/run" data-nav="#/run">run</a>
+    <a href="#/jobs" data-nav="#/jobs">jobs</a>
+    <a href="#/manage" data-nav="#/manage">manage</a>
+  </nav>
+  <span id="job-indicator" class="indicator" hidden></span>
+  <button id="theme-toggle" type="button" title="toggle theme">theme</button>
+  <button id="logout" type="button">logout</button>
+</header>
+<main id="app" aria-live="polite"></main>
+<script src="/static/app.js"></script>
+</body>
+</html>

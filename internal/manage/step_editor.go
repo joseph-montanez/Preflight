@@ -19,6 +19,10 @@ var (
 
 type stepInputRow struct {
 	inputs [5]textinput.Model // account, workdir/local, command/remote, shell, kind
+	// become carries the step's escalation block through an edit of the
+	// other columns. It is not edited here, but dropping it would silently
+	// downgrade a privileged step to the login user, so it round-trips.
+	become *config.BecomeConfig
 }
 
 // stepEditor is a focused, row-based editor for task steps. Columns stay
@@ -42,13 +46,14 @@ type stepEditor struct {
 func newStepEditor(steps []config.TaskStep, accounts []string) *stepEditor {
 	editor := &stepEditor{accounts: accounts}
 	for _, step := range steps {
+		var row stepInputRow
 		if step.IsUpload() {
-			editor.rows = append(editor.rows, newStepInputRow(
-				step.AccountID, step.Upload, step.Remote, "", config.TaskStepUpload))
+			row = newStepInputRow(step.AccountID, step.Upload, step.Remote, "", config.TaskStepUpload)
 		} else {
-			editor.rows = append(editor.rows, newStepInputRow(
-				step.AccountID, step.Workdir, step.Run, step.Shell, config.TaskStepRun))
+			row = newStepInputRow(step.AccountID, step.Workdir, step.Run, step.Shell, config.TaskStepRun)
 		}
+		row.become = step.Become
+		editor.rows = append(editor.rows, row)
 	}
 	if len(editor.rows) == 0 {
 		editor.rows = append(editor.rows, newStepInputRow("", "", "", "", ""))
@@ -331,7 +336,10 @@ func (e *stepEditor) validSteps() ([]config.TaskStep, error) {
 			if middle2 == "" {
 				return nil, fmt.Errorf("row %d: command is required", i+1)
 			}
-			steps = append(steps, config.TaskStep{AccountID: account, Workdir: middle1, Run: middle2, Shell: shell})
+			steps = append(steps, config.TaskStep{
+				AccountID: account, Workdir: middle1, Run: middle2, Shell: shell,
+				Become: e.rows[i].become,
+			})
 		case config.TaskStepUpload:
 			if middle1 == "" {
 				return nil, fmt.Errorf("row %d: local path is required", i+1)
@@ -341,6 +349,9 @@ func (e *stepEditor) validSteps() ([]config.TaskStep, error) {
 			}
 			if shell != "" {
 				return nil, fmt.Errorf("row %d: shell applies to run steps only", i+1)
+			}
+			if e.rows[i].become != nil {
+				return nil, fmt.Errorf("row %d: become applies to run steps only", i+1)
 			}
 			steps = append(steps, config.TaskStep{AccountID: account, Upload: middle1, Remote: middle2})
 		default:

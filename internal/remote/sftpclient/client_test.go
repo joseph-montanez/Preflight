@@ -1,6 +1,7 @@
 package sftpclient
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -22,5 +23,14 @@ func TestProbeWithoutConnectionFails(t *testing.T) {
 	c := New(config.Account{ID: "x"}, nil)
 	if err := c.probe(); err == nil {
 		t.Fatal("probe with no connection should fail")
+	}
+}
+
+func TestExecCanceledContextUnconnected(t *testing.T) {
+	c := New(config.Account{ID: "x"}, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := c.Exec(ctx, "echo hi", nil, nil); err == nil {
+		t.Fatal("Exec with canceled ctx should fail")
 	}
 }
